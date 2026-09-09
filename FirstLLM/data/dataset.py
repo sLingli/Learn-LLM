@@ -1,0 +1,159 @@
+"""
+第三步：把文本变成模型能学的 (X, Y)
+===================================
+
+这是整个项目最关键的一步，也是「预训练」的核心秘密。
+
+大语言模型的训练任务极其简单，简单到离谱：
+
+        给你前面所有的字，预测下一个字
+
+    "今天天气很" → 预测 "好"
+    "今天天气很好" → 预测 "，"
+
+那 (X, Y) 怎么来？就一行代码：
+
+    X = tokens[:-1]     # 今天天气很
+    Y = tokens[1:]      #   天天气很好
+
+**错位一位。** 就这么简单。
+
+所有 GPT / LLaMA 的预训练，本质上都在做这一件事。
+模型见过的文本足够多之后，它就学会了"什么字后面该接什么字"，
+看起来就像在思考一样。
+
+举个完整例子：
+    tokens = [15, 23, 47, 62, 88]
+    X      = [15, 23, 47, 62]       输入
+    Y      = [23, 47, 62, 88]       要预测的目标
+    （第 1 个位置看到 15，要预测 23；第 2 个位置看到 15,23，要预测 47……）
+"""
+
+import json
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+
+class PretrainDataset(Dataset):
+    """
+    预训练数据集：纯文本，预测下一个字
+
+    每条数据返回三个东西：
+        X          (T,)   输入 token
+        Y          (T,)   要预测的目标 token
+        loss_mask  (T,)   哪些位置要算 loss（padding 的位置填 0，不算）
+    """
+
+    def __init__(self, data_path: str, tokenizer, max_length: int = 512):
+        self.data_path = data_path
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+        self.padding_id = 0     # 一般 <unk> 或 <pad> 的 id 是 0
+
+        # 预扫描：记下每一行的字节偏移
+        # 这样取第 10000 条时不用从头读，直接 seek 过去，快得多
+        self._offsets = [0]
+        with open(data_path, "rb") as f:
+            while f.readline():
+                self._offsets.append(f.tell())
+        self._total = len(self._offsets) - 1
+
+    def __len__(self):
+        return self._total
+
+    def __getitem__(self, index: int):
+        # 1. 用偏移量直接跳到那一行
+        with open(self.data_path, "rb") as f:
+            f.seek(self._offsets[index])
+            line = f.readline().decode("utf-8")
+
+        text = json.loads(line)["text"]
+
+        # 2. 分词成 id
+        input_id = self.tokenizer.encode(text).ids[: self.max_length]
+
+        # 3. 不够长就补 padding，并记下哪些位置是真的（loss_mask=1）
+        text_len = len(input_id)
+        padding_len = self.max_length - text_len
+        input_id = input_id + [self.padding_id] * padding_len
+        loss_mask = [1] * text_len + [0] * padding_len
+        #                             ↑ padding 位置不算 loss
+
+        # 4. 错位一位，切出 X 和 Y
+        input_id = np.array(input_id)
+        X = input_id[:-1].astype(np.int64)
+        Y = input_id[1:].astype(np.int64)
+        loss_mask = np.array(loss_mask[1:]).astype(np.int64)
+
+        return torch.from_numpy(X), torch.from_numpy(Y), torch.from_numpy(loss_mask)
+
+
+class SFTDataset(Dataset):
+    """
+    监督微调数据集：学「听懂问题并回答」
+
+    跟预训练的区别在哪？
+
+    预训练：给一段话，预测下一个字
+            → 模型学会"说话"，但不会"回答问题"
+            → 你问它"中国的首都是哪"，它可能接一句"美国的省会是哪里"
+              （因为它只想把句子续写得通顺）
+
+    SFT：   给一段对话，只让它学「助手回答的那部分」
+            → 用 loss_mask 把问题和系统提示遮住，只在回答处算 loss
+
+    数据长这样：
+        [
+          {"role": "user",      "content": "中国的首都是哪里？"},
+          {"role": "assistant", "content": "北京。"}
+        ]
+    """
+
+    def __init__(self, data_path: str, tokenizer, max_length: int = 512):
+        self.data_path = data_path
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+        self.padding_id = 0
+
+        self._offsets = [0]
+        with open(data_path, "rb") as f:
+            while f.readline():
+                self._offsets.append(f.tell())
+        self._total = len(self._offsets) - 1
+
+    def __len__(self):
+        return self._total
+
+    def _build_loss_mask(self, input_ids: list) -> list:
+        """
+        只在「助手回答」的位置标 1，其余标 0
+
+        做法：找到 <|im_start|>assistant 这段标记的位置，
+              从它后面开始，一直到 <|im_end|>，全部标 1。
+
+        实现提示：
+          1. 先把 "<|im_start|>assistant\n" 编码成 id 序列，记为 a_seq
+          2. 在 input_ids 里滑动找匹配 a_seq 的位置
+          3. 从匹配结束处开始，一直标 1，直到遇到 eos（<|im_end|>）
+        """
+        # TODO: 在这里实现
+        raise NotImplementedError()
+
+    def __getitem__(self, index: int):
+        # TODO: 照 PretrainDataset 的流程写，但 loss_mask 换成 _build_loss_mask
+        raise NotImplementedError()
+
+
+def build_sft_jsonl(raw_pairs, save_path: str):
+    """
+    把 (问题, 回答) 列表存成 SFT 用的 jsonl
+
+    格式：
+        [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]
+
+    实现提示：
+        遍历 raw_pairs，每条拼成上面的结构，json.dumps 写一行
+    """
+    # TODO: 在这里实现
+    raise NotImplementedError()
