@@ -52,8 +52,22 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))   # 只有缩放，没有偏置 β
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # TODO: 在这里实现
-        raise NotImplementedError("先照着注释实现 RMSNorm")
+        # 1. 先转成 float32 再算。
+        #    用 bf16/fp16 训练时，x² 可能超出半精度能表示的范围（溢出），
+        #    所以先在 float32 下算完，再转回原来的精度。
+        xf = x.float()
+
+        # 2. 算均方根的倒数：1 / sqrt(mean(x²) + eps)
+        #    - x.pow(2)                 每个元素平方
+        #    - .mean(-1, keepdim=True)  沿最后一维求平均
+        #      keepdim 是关键：不加它，形状会从 (B,T,D) 变成 (B,T)，
+        #      后面就没法跟 x 广播相乘了
+        #    - torch.rsqrt()            reciprocal sqrt，开根号再取倒数，一步到位
+        #    - + self.eps              防止分母为 0
+        rms_inv = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
+
+        # 3. 归一化，转回原精度，再乘可学习的缩放因子
+        return (xf * rms_inv).type_as(x) * self.weight
 
 
 # ============================================================
