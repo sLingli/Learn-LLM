@@ -84,14 +84,38 @@ def precompute_freqs_cis(dim: int, end: int, theta: float = 10000.0):
     返回：
         cos, sin，形状都是 (end, dim // 2)
 
-    实现提示：
-      1. freqs = 1.0 / (theta ** (arange(0, dim, 2)[:dim//2] / dim))
-      2. t = arange(end)
-      3. freqs = outer(t, freqs)   外积 → (end, dim//2)
-      4. 返回 cos(freqs), sin(freqs)
+    直觉：把 dim 个数字两两分组，每组当一个「复数」。
+         一共 dim/2 组，每组分配一个不同的旋转速度（频率）。
+         位置越靠后，转过的角度越大。
     """
-    # TODO: 在这里实现
-    raise NotImplementedError()
+    # 第 1 步：给 dim/2 个「维度对」各分配一个旋转频率
+    #
+    #   arange(0, dim, 2)  →  [0, 2, 4, 6, ...]  共 dim/2 个
+    #   除以 dim 后做 theta 的指数：
+    #       第 0 组：theta^0     = 1        → 频率 1      （转得最快）
+    #       第 1 组：theta^(2/d)            → 频率稍慢
+    #       最后组：theta^((d-2)/d) ≈ theta → 频率 1/10000（转得最慢）
+    #
+    #   生活类比 —— 钟表的三根针：
+    #       秒针转得飞快 → 区分「这一分钟内」的精确位置
+    #       时针转得极慢 → 表示「大概几点」这种粗略位置
+    #   高频维度管近距离的精确位置，低频维度管远距离的粗略位置。
+    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim))
+
+    # 第 2 步：位置序列 [0, 1, 2, ..., end-1]
+    t = torch.arange(end, device=freqs.device)
+
+    # 第 3 步：外积 —— 每个位置 × 每个频率 = 该位置该维度转过的角度
+    #   t     : (end,)        freqs: (dim/2,)
+    #   外积后: (end, dim/2)   每个元素 = 位置 × 频率 = 角度（弧度）
+    freqs = torch.outer(t, freqs).float()
+
+    # 第 4 步：角度 → cos 和 sin
+    #   为什么要 cos/sin 而不是直接存角度？
+    #   因为后面做旋转时全是乘 cos、乘 sin，提前算好省事。
+    freqs_cos = torch.cos(freqs)
+    freqs_sin = torch.sin(freqs)
+    return freqs_cos, freqs_sin
 
 
 def reshape_for_broadcast(freqs_cis: torch.Tensor, x: torch.Tensor):
@@ -116,14 +140,47 @@ def apply_rotary_emb(xq: torch.Tensor, xk: torch.Tensor,
 
     核心思路（这是全项目最绕的地方，慢慢来）：
       1. 把最后一维的相邻两个数字当成一对「实部 + 虚部」
-         x[..., 0::2] 是实部，x[..., 1::2] 是虚部
+         x[..., 0::2] 是实部（第 0、2、4... 位）
+         x[..., 1::2] 是虚部（第 1、3、5... 位）
       2. 复数乘法展开：
          新实部 = 实部×cos - 虚部×sin
          新虚部 = 实部×sin + 虚部×cos
       3. 用 stack + flatten 交错拼回原来的形状
+
+    形状怎么变的（最卡人的地方）：
+        x       : (B, T, H, Dh)      Dh 是偶数
+        x_r     : (B, T, H, Dh/2)    取偶数位
+        cos/sin : (T, Dh/2) → (1, T, 1, Dh/2)    靠 reshape_for_broadcast
+        out_r   : (B, T, H, Dh/2)    广播相乘
+        stack后 : (B, T, H, Dh/2, 2)
+        flatten : (B, T, H, Dh)      最后两维合并，交错排布
     """
-    # TODO: 在这里实现
-    raise NotImplementedError()
+    # ---- 1. 拆成实部和虚部 ----
+    # 先转 float，防止半精度下精度不够
+    xq_r = xq.float()[..., 0::2]     # 第 0、2、4... 位 → 实部
+    xq_i = xq.float()[..., 1::2]     # 第 1、3、5... 位 → 虚部
+    xk_r = xk.float()[..., 0::2]
+    xk_i = xk.float()[..., 1::2]
+
+    # ---- 2. 把 (T, Dh/2) 的频率表掰成能广播的形状 (1, T, 1, Dh/2) ----
+    freqs_cos = reshape_for_broadcast(freqs_cos, xq_r)
+    freqs_sin = reshape_for_broadcast(freqs_sin, xq_r)
+
+    # ---- 3. 复数乘法：(r + i·j) × (cos + sin·j) ----
+    # 展开后：
+    #   实部 = r·cos - i·sin
+    #   虚部 = r·sin + i·cos
+    xq_out_r = xq_r * freqs_cos - xq_i * freqs_sin
+    xq_out_i = xq_r * freqs_sin + xq_i * freqs_cos
+    xk_out_r = xk_r * freqs_cos - xk_i * freqs_sin
+    xk_out_i = xk_r * freqs_sin + xk_i * freqs_cos
+
+    # ---- 4. 交错拼回 [r0, i0, r1, i1, ...] ----
+    # stack 之后是 (..., Dh/2, 2)，flatten(-2) 把最后两维合并成 Dh
+    xq_out = torch.stack([xq_out_r, xq_out_i], dim=-1).flatten(-2)
+    xk_out = torch.stack([xk_out_r, xk_out_i], dim=-1).flatten(-2)
+
+    return xq_out.type_as(xq), xk_out.type_as(xk)
 
 
 def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
