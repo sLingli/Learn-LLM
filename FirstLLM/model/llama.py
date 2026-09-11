@@ -194,9 +194,41 @@ def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
       x[:, :, :, None, :]  →  (B, T, Hk, 1, Dh)
       .expand(B, T, Hk, n_rep, Dh)
       .reshape(B, T, Hk * n_rep, Dh)
+
+    拿具体数字走一遍，假设 B=2, T=4, Hk=4, Dh=16, n_rep=2：
+
+        x               (2, 4, 4, 16)      4 个 KV 头
+        ↓ 插一个维度
+                        (2, 4, 4, 1, 16)
+        ↓ expand 广播
+                        (2, 4, 4, 2, 16)   每个 KV 头变成 2 份（但没真占内存）
+        ↓ reshape 合并最后两维
+        输出            (2, 4, 8, 16)      8 个头，够 Q 用了
+
+    合并后的对应关系：
+        KV头0 → 输出头0、头1
+        KV头1 → 输出头2、头3
+        KV头2 → 输出头4、头5
+        KV头3 → 输出头6、头7
+    也就是说：Q头0和Q头1 共用 KV头0，Q头2和Q头3 共用 KV头1……
     """
-    # TODO: 在这里实现
-    raise NotImplementedError()
+    bs, slen, n_kv_heads, head_dim = x.shape
+
+    # 一对一时直接返回，省一次无谓的变换
+    if n_rep == 1:
+        return x
+
+    return (
+        # 1. 在头的维度后面插一个长度为 1 的新维度，给复制留位置
+        x[:, :, :, None, :]
+        # 2. 把这个维度从 1 广播成 n_rep
+        #    ⚠️ 关键：expand 是「视图」，它只是让同一块内存看起来被用了多次，
+        #       并不会真的把数据复制 n_rep 份！所以这一步几乎不花显存。
+        .expand(bs, slen, n_kv_heads, n_rep, head_dim)
+        # 3. 把 (n_kv_heads, n_rep) 这两维合并，得到 n_heads
+        #    reshape 对不连续的张量会触发真正的拷贝，所以到这一步才占内存
+        .reshape(bs, slen, n_kv_heads * n_rep, head_dim)
+    )
 
 
 # ============================================================
