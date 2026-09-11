@@ -22,6 +22,8 @@
     Dh = head_dim = D // H（每个头多少维）
 """
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -266,8 +268,63 @@ class Attention(nn.Module):
         self.dropout = nn.Dropout(cfg.dropout)
 
     def forward(self, x, freqs_cos, freqs_sin, mask=None):
-        # TODO: 照上面七步实现
-        raise NotImplementedError()
+        B, T, _ = x.shape
+
+        # ---- 1. 线性变换：一份输入，投影成三种角色 ----
+        # 注意 wk/wv 的输出宽度比 wq 窄（Hk*Dh < H*Dh），这就是 GQA 省参数的地方
+        q = self.wq(x)      # (B, T, H  * Dh)
+        k = self.wk(x)      # (B, T, Hk * Dh)
+        v = self.wv(x)      # (B, T, Hk * Dh)
+
+        # ---- 2. 拆头：把最后一维拆成 (头数, 每头维度) ----
+        # view 不改变内存，只是换个方式看待同一块数据
+        q = q.view(B, T, self.n_heads, self.head_dim)
+        k = k.view(B, T, self.n_kv_heads, self.head_dim)
+        v = v.view(B, T, self.n_kv_heads, self.head_dim)
+
+        # ---- 3. 加位置信息：只有 Q 和 K 需要旋转，V 不需要 ----
+        # 为什么 V 不转？
+        #   因为位置信息最终是通过「Q·K 的点积」起作用的，
+        #   V 只负责"搬运内容"，不参与相似度计算。
+        q, k = apply_rotary_emb(q, k, freqs_cos, freqs_sin)
+
+        # ---- 4. GQA：KV 头不够，复制补齐到跟 Q 一样多 ----
+        k = repeat_kv(k, self.n_rep)
+        v = repeat_kv(v, self.n_rep)
+
+        # ---- 5. 把头维度挪到前面，方便做批量矩阵乘法 ----
+        # (B, T, H, Dh) → (B, H, T, Dh)
+        # 这样最后两维 (T, Dh) 就是标准的矩阵形状
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        # ---- 6. 核心公式：softmax(QK^T / sqrt(Dh) + mask) @ V ----
+        # QK^T: (B,H,T,Dh) @ (B,H,Dh,T) → (B,H,T,T)
+        # 得到的矩阵第 [i][j] 项 = "第 i 个位置对第 j 个位置的关注分数"
+        scores = q @ k.transpose(-2, -1)
+
+        # 除以 sqrt(Dh)：Dh 越大点积越大，不缩放的话 softmax 会变成一个尖峰
+        scores = scores / math.sqrt(self.head_dim)
+
+        # 加上因果掩码：未来位置是 -inf，softmax 后正好变成 0
+        if mask is not None:
+            scores = scores + mask
+
+        # softmax 前转 float32，避免半精度下指数运算溢出
+        scores = F.softmax(scores.float(), dim=-1).type_as(q)
+
+        # 注意：这里 dropout 的是「注意力权重」，不是特征
+        scores = self.dropout(scores)
+
+        # 加权求和：(B,H,T,T) @ (B,H,T,Dh) → (B,H,T,Dh)
+        out = scores @ v
+
+        # ---- 7. 拼回头，再过一次输出投影 ----
+        # transpose 回来 → (B, T, H, Dh)，再合并最后两维 → (B, T, D)
+        # contiguous() 是必须的：transpose 后内存不连续，view 会报错
+        out = out.transpose(1, 2).contiguous().view(B, T, -1)
+        return self.wo(out)
 
 
 # ============================================================
@@ -293,8 +350,12 @@ class FeedForward(nn.Module):
         self.dropout = nn.Dropout(cfg.dropout)
 
     def forward(self, x):
-        # TODO: 一行就能写完，F.silu 是现成的
-        raise NotImplementedError()
+        # 一行就写完：阀门 × 内容，再降维
+        #   F.silu(self.w1(x))  →  阀门，值域 (-0.28, +∞)，决定"放行多少"
+        #   self.w3(x)          →  内容，真正的信息
+        #   两者逐元素相乘       →  被门控后的信息
+        #   最后 w2 降回 dim 维
+        return self.dropout(self.w2(F.silu(self.w1(x)) * self.w3(x)))
 
 
 # ============================================================
