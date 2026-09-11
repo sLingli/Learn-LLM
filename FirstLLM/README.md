@@ -66,6 +66,40 @@ python train_sft.py --ckpt ckpt/pretrain_final.pth
 python generate.py --ckpt ckpt/sft_final.pth
 ```
 
+## ⚠️ 怎么跑代码（重要，先看这个）
+
+**别直接用 `python` 命令**——那会调到系统自带的 Python 3.14，里面没有 torch。
+
+必须用装好 torch 的那个环境：
+
+```powershell
+cd C:\Users\DELL\Desktop\LLM\FirstLLM
+C:\Users\DELL\.workbuddy\binaries\python\envs\llm\Scripts\python.exe tests\test_attention.py
+```
+
+### 更省事的办法：一键脚本
+
+```powershell
+cd C:\Users\DELL\Desktop\LLM\FirstLLM
+.\run_test.bat              # 跑全部测试
+.\run_test.bat attention    # 只跑某一个
+```
+
+可选名字：`rmsnorm` / `rope` / `gqa` / `attention`
+
+### 想直接用 `python` 命令？先激活环境
+
+```powershell
+cd C:\Users\DELL\Desktop\LLM\FirstLLM
+& "C:\Users\DELL\.workbuddy\binaries\python\envs\llm\Scripts\Activate.ps1"
+python tests\test_attention.py
+```
+
+激活成功后命令行前面会出现 `(llm)` 字样。之后这个窗口里 `python` 就指向正确的环境了。
+
+> 如果提示「禁止运行脚本」，先执行一次：
+> `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`
+
 ## 推荐配置（你的 RTX 3050 4GB）
 
 | 档位 | dim | 层数 | 参数量 | 静态显存 | 用途 |
