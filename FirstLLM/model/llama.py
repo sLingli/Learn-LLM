@@ -380,8 +380,16 @@ class DecoderLayer(nn.Module):
         self.ffn_norm = RMSNorm(cfg.dim, cfg.norm_eps)
 
     def forward(self, x, freqs_cos, freqs_sin, mask=None):
-        # TODO: 两行，注意 Pre-Norm 的顺序
-        raise NotImplementedError()
+        # 第一行：先归一化 → 进注意力 → 结果加回原来的 x
+        #   self.attention_norm(x) 在 self.attention(...) 的「里面」
+        #   ↑ 这就是 Pre-Norm：归一化在子层之前，残差路径上不经过 Norm
+        #   freqs_cos/sin 是 RoPE 的角度表，mask 是因果掩码，原样往下传
+        h = x + self.attention(self.attention_norm(x), freqs_cos, freqs_sin, mask)
+
+        # 第二行：再归一化 → 进前馈网络 → 结果加回 h
+        out = h + self.feed_forward(self.ffn_norm(h))
+
+        return out
 
 
 class MiniLLaMA(nn.Module):
@@ -408,21 +416,94 @@ class MiniLLaMA(nn.Module):
         self.norm = RMSNorm(cfg.dim, cfg.norm_eps)
         self.output = nn.Linear(cfg.dim, cfg.vocab_size, bias=False)
 
-        # TODO: 权重共享，把这两行接起来
-        # TODO: 用 register_buffer 注册 RoPE 的 cos/sin（它们不是参数，不参与训练）
-        # TODO: 生成因果掩码
+        # ---- ① 权重共享 ----
+        # 让「输入词表」和「输出层」用同一块权重。
+        # LLaMA 全系都这么干，直接省掉 vocab_size × dim 个参数。
+        # 直觉：反正都是在做"token ↔ 向量"的映射，共用一份就够了。
+        #   注意是「赋值」不是「复制」——两个名字指向同一个张量，
+        #   训练时更新一次，两边同时变。
+        self.tok_embeddings.weight = self.output.weight
 
-    def forward(self, tokens, targets=None):
-        """
-        tokens:  (B, T)
-        targets: (B, T) 训练时传，用来算 loss；生成时传 None
+        # ---- ② RoPE 的角度表 ----
+        # 这些是提前算好的常量，**不参与训练**，所以用 register_buffer 而不是 Parameter。
+        # 区别：
+        #   Parameter      → 会被优化器更新，算进参数量
+        #   register_buffer → 不会被更新，但会跟着 model.to("cuda") 一起搬家
+        #
+        # persistent=False 表示不写进 state_dict。
+        # 反正随时能从配置重新算出来，存了只会让模型文件白白变大。
+        freqs_cos, freqs_sin = precompute_freqs_cis(
+            cfg.head_dim, cfg.max_seq_len, cfg.rope_theta
+        )
+        self.register_buffer("freqs_cos", freqs_cos, persistent=False)
+        self.register_buffer("freqs_sin", freqs_sin, persistent=False)
 
-        返回：logits (B, T, vocab_size)，如果传了 targets 则再返回 loss
+        # ---- ③ 因果掩码 ----
+        # 上三角（不含对角线）全是 -inf，其余是 0。
+        # 加到 attention 分数上之后，softmax 会给"未来位置"分配 0 权重 —— 看不见未来。
+        #
+        # 为什么不每次 forward 现算？
+        #   它是固定的，跟输入无关。算一次存下来，省时间。
+        mask = torch.full((cfg.max_seq_len, cfg.max_seq_len), float("-inf"))
+        mask = torch.triu(mask, diagonal=1)
+        # 补两个维度 → (1, 1, T, T)，这样能广播到 attention 的 (B, H, T, T)
+        self.register_buffer("mask", mask[None, None, :, :], persistent=False)
+
+    def forward(self, tokens, targets=None, loss_mask=None):
         """
-        # TODO: 查嵌入 → 过 N 层 → 最终 norm → 输出层
-        # TODO: 如果 targets 不为 None，用 F.cross_entropy 算 loss
-        #       注意要把 (B,T,V) 和 (B,T) 展平成 (B*T, V) 和 (B*T)
-        raise NotImplementedError()
+        tokens:    (B, T)         输入的 token id
+        targets:   (B, T)         训练时传，要预测的下一个 token；生成时传 None
+        loss_mask: (B, T)         1 = 这个位置算 loss，0 = 不算（padding 位置）
+
+        返回：
+            只传 tokens            → logits (B, T, vocab_size)
+            传了 targets           → (logits, loss)
+        """
+        B, T = tokens.shape
+
+        # ---- ① 查词表：token id → 向量 ----
+        h = self.tok_embeddings(tokens)      # (B, T) → (B, T, dim)
+        h = self.dropout(h)
+
+        # ---- ② 从 buffer 里取出本次需要的部分 ----
+        # 不用整个 max_seq_len，按实际序列长度 T 切片就够，省计算
+        freqs_cos = self.freqs_cos[:T]                  # (T, head_dim/2)
+        freqs_sin = self.freqs_sin[:T]
+        mask = self.mask[:, :, :T, :T]                  # (1, 1, T, T)
+
+        # ---- ③ 一层层往上堆 ----
+        for layer in self.layers:
+            h = layer(h, freqs_cos, freqs_sin, mask)
+
+        # ---- ④ 最终归一化 + 投影回词表 ----
+        h = self.norm(h)
+        logits = self.output(h)                          # (B, T, vocab_size)
+
+        # ---- ⑤ 要算 loss 的话 ----
+        if targets is None:
+            return logits
+
+        # cross_entropy 要求输入端是 (N, C) 的形状，所以要展平：
+        #   logits (B, T, V) → (B*T, V)
+        #   targets (B, T)   → (B*T,)
+        # 用 reduction="none" 先算出每个位置的 loss，再手动加权平均，
+        # 这样才能用上 loss_mask（padding 的位置不该算 loss）
+        loss = F.cross_entropy(
+            logits.view(-1, logits.size(-1)),
+            targets.reshape(-1),
+            reduction="none",
+        )
+
+        if loss_mask is not None:
+            mask_flat = loss_mask.reshape(-1).float()
+            loss = loss * mask_flat                    # padding 位置乘 0
+            # 除以「真实 token 数」而不是总长度 —— 否则 padding 越多，
+            # loss 显得越小，会误导你判断训练效果
+            loss = loss.sum() / mask_flat.sum().clamp(min=1.0)
+        else:
+            loss = loss.mean()
+
+        return logits, loss
 
     @torch.no_grad()
     def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
@@ -433,13 +514,42 @@ class MiniLLaMA(nn.Module):
         temperature: 越小越保守，越大越随机
         top_k:      只在概率最高的 k 个里挑，避免抽到乱七八糟的
         """
-        # TODO: 循环 max_new_tokens 次
-        #   1. 截断到 max_seq_len
-        #   2. forward 拿到 logits，只取最后一个位置
-        #   3. 除以 temperature，可选 top_k 过滤
-        #   4. softmax 成概率，torch.multinomial 抽样
-        #   5. 拼回序列
-        raise NotImplementedError()
+        for _ in range(max_new_tokens):
+            # ---- ① 截断 ----
+            # 模型最长只能看 max_seq_len 个 token，超出就只保留最近的一段
+            idx_cond = idx[:, -self.cfg.max_seq_len:]
+
+            # ---- ② 前向，但要的是「最后一个位置」的预测 ----
+            # 因为自回归生成时，我们只关心"下一个 token 是什么"，
+            # 前面位置的预测早就用不上了
+            logits = self(idx_cond)              # (B, T, V)
+            logits = logits[:, -1, :]            # (B, V)  只取最后一个位置
+
+            # ---- ③ 温度 ----
+            # 除以 temperature：
+            #   temperature < 1 → logits 被放大 → 概率分布更尖锐 → 更保守
+            #   temperature > 1 → logits 被压平 → 分布更均匀 → 更随机
+            logits = logits / temperature
+
+            # ---- ④ top_k 过滤 ----
+            # 只在概率最高的 k 个候选里挑，其余直接设成 -inf（softmax 后变 0）
+            # 作用：避免偶尔抽到概率极低的离谱 token
+            if top_k is not None:
+                k = min(top_k, logits.size(-1))
+                v, _ = torch.topk(logits, k)
+                # v[:, [-1]] 是第 k 大的那个值，比它小的全部踢掉
+                logits = logits.masked_fill(logits < v[:, [-1]], float("-inf"))
+
+            # ---- ⑤ 转成概率并采样 ----
+            # 注意这里不是取 argmax（那样每次结果都一样，很死板），
+            # 而是按概率「掷骰子」，所以同样的问题每次回答会略有不同
+            probs = F.softmax(logits, dim=-1)
+            idx_next = torch.multinomial(probs, num_samples=1)   # (B, 1)
+
+            # ---- ⑥ 把新 token 接到序列末尾，进入下一轮 ----
+            idx = torch.cat((idx, idx_next), dim=1)
+
+        return idx
 
     def count_parameters(self) -> int:
         """数一下有多少参数"""
