@@ -381,7 +381,7 @@ class DecoderLayer(nn.Module):
 
     def forward(self, x, freqs_cos, freqs_sin, mask=None):
         # 第一行：先归一化 → 进注意力 → 结果加回原来的 x
-        #   self.attention_norm(x) 在 self.attention(...) 的「里面」
+        #   self.attention_norm(x) 在 self.attention(...) 的「里面U
         #   ↑ 这就是 Pre-Norm：归一化在子层之前，残差路径上不经过 Norm
         #   freqs_cos/sin 是 RoPE 的角度表，mask 是因果掩码，原样往下传
         h = x + self.attention(self.attention_norm(x), freqs_cos, freqs_sin, mask)
