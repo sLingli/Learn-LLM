@@ -73,20 +73,56 @@ class PretrainDataset(Dataset):
         # 2. 分词成 id
         input_id = self.tokenizer.encode(text).ids[: self.max_length]
 
-        # 3. 不够长就补 padding，并记下哪些位置是真的（loss_mask=1）
-        text_len = len(input_id)
-        padding_len = self.max_length - text_len
-        input_id = input_id + [self.padding_id] * padding_len
-        loss_mask = [1] * text_len + [0] * padding_len
-        #                             ↑ padding 位置不算 loss
+        # 3. 【优化点】这里不再 padding！
+        #
+        #    原来每条都补到固定的 max_length（512），但数据平均长度只有 ~95，
+        #    意味着 80% 的位置都是 0 —— 模型还要为这些 0 做完整的计算，纯浪费。
+        #
+        #    现在改成「原样返回」，真正的 padding 交给 collate_fn 去做，
+        #    按「这一批里最长的那个」补 —— 算力按实际需要分配。
 
         # 4. 错位一位，切出 X 和 Y
         input_id = np.array(input_id)
         X = input_id[:-1].astype(np.int64)
         Y = input_id[1:].astype(np.int64)
-        loss_mask = np.array(loss_mask[1:]).astype(np.int64)
+        # 这里没补 padding，所以所有位置都是有效的
+        loss_mask = np.ones_like(X, dtype=np.int64)
 
         return torch.from_numpy(X), torch.from_numpy(Y), torch.from_numpy(loss_mask)
+
+
+def collate_fn(batch):
+    """
+    把一批「长度不一」的样本，补齐到「本批最长」的长度。
+
+    这个函数由 DataLoader 在组 batch 时自动调用（要通过 collate_fn= 参数传进去）。
+
+    为什么要它？
+        数据集里的文本长短不一（有的 20 字，有的 500 字）。
+        如果统一补到固定的 512，短文本就白白浪费算力。
+        按「本批最长的那条」来补，浪费最少。
+
+    参数:
+        batch: 一个列表，每项是 (X, Y, loss_mask)，长度各不相同
+    返回:
+        X, Y, M 三个张量，形状都是 (batch_size, 本批最长长度)
+    """
+    xs, ys, ms = zip(*batch)                     # 拆成三列
+    max_len = max(x.size(0) for x in xs)         # 本批最长的那条
+
+    # 先建全 0 的容器（0 就是 padding）
+    X = torch.zeros(len(xs), max_len, dtype=torch.long)
+    Y = torch.zeros(len(ys), max_len, dtype=torch.long)
+    M = torch.zeros(len(ms), max_len, dtype=torch.float)
+
+    # 把每条真实数据填进去，剩下的位置保持 0
+    for i, (x, y, m) in enumerate(batch):
+        n = x.size(0)
+        X[i, :n] = x
+        Y[i, :n] = y
+        M[i, :n] = m
+
+    return X, Y, M
 
 
 class SFTDataset(Dataset):

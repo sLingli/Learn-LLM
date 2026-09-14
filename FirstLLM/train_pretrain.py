@@ -29,7 +29,7 @@ from tqdm import tqdm
 
 from config.llm_config import ModelConfig, TrainConfig
 from model.llama import MiniLLaMA
-from data.dataset import PretrainDataset
+from data.dataset import PretrainDataset, collate_fn
 
 
 class Tee:
@@ -138,8 +138,15 @@ def train_one_epoch(model, dataloader, optimizer, cfg: TrainConfig,
             running_loss += loss.item() * cfg.accumulation_steps   # 还原成未缩放的值
 
             if step % cfg.log_interval == 0:
-                pbar.set_postfix({"loss": f"{running_loss/cfg.log_interval:.4f}",
-                                  "lr": f"{lr:.2e}"})
+                avg_loss = running_loss / cfg.log_interval
+                pbar.set_postfix({"loss": f"{avg_loss:.4f}", "lr": f"{lr:.2e}"})
+
+                # 除了进度条上那行 postfix，再单独写一行纯文本进日志。
+                # 为什么？因为进度条那行会被 tqdm 不断覆盖/重写，
+                # 而这行是实打实的一行，监视器读起来更可靠。
+                pbar.write(f"step {step:>4}/{total_steps}   "
+                           f"loss={avg_loss:.4f}   lr={lr:.2e}")
+
                 running_loss = 0.0
 
             if step % cfg.save_interval == 0:
@@ -170,7 +177,6 @@ def main():
 
     # 2. 造数据
     from tokenizers import Tokenizer
-    from data.dataset import PretrainDataset
 
     tokenizer = Tokenizer.from_file("tokenizer/tokenizer.json")
     dataset = PretrainDataset(cfg.data_path, tokenizer, cfg.max_seq_len)
@@ -180,6 +186,7 @@ def main():
         shuffle=True,                       # 打乱顺序，不然模型会记住"第几条"
         num_workers=cfg.num_workers,
         pin_memory=(device == "cuda"),      # 锁页内存，GPU 传输快一点
+        collate_fn=collate_fn,              # 按「本批最长」补齐，省算力
     )
     print(f"数据集：{len(dataset):,} 条")
 

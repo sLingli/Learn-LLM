@@ -82,7 +82,7 @@ class TrainConfig:
     accumulation_steps: int = 16     # 梯度累积：攒 16 个小批次再更新一次
                                      # 等效 batch = 8 × 16 = 128
     warmup_ratio: float = 0.03       # 前 3% 的步数用来预热学习率
-    log_interval: int = 50           # 每多少步打印一次 loss
+    log_interval: int = 20           # 每多少步打印一次 loss（20 步约 30 秒）
     save_interval: int = 200         # 每多少步存一次模型
 
     # ---- 工程 ----
