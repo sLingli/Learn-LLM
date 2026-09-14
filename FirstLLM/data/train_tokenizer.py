@@ -31,7 +31,9 @@ from tokenizers.normalizers import NFKC
 # ============================================================
 DATA_PATH = "data/processed/pretrain.jsonl"
 SAVE_DIR = "tokenizer"
-VOCAB_SIZE = 6400        # 词表大小，要跟 config 里的 vocab_size 一致！
+VOCAB_SIZE = 16000       # 词表大小，要跟 config 里的 vocab_size 一致！
+                         # 中文建议 16000 以上：词表太小会把词切得很碎，
+                         # 序列变长 → 训练变慢 → 效果还差
 
 # 特殊 token，顺序不能乱（id 从 0 开始按这个顺序分配）
 SPECIAL_TOKENS = ["<unk>", "<s>", "</s>", "<|im_start|>", "<|im_end|>"]
@@ -48,8 +50,13 @@ def read_texts(jsonl_path: str):
         语料可能有几个 G，一次性读进内存会炸。
         yield 是一条一条喂给分词器的，内存占用恒定。
     """
-    # TODO: 在这里实现
-    raise NotImplementedError()
+    with open(jsonl_path, "r", encoding="utf-8") as f:
+        for line in f:
+            try:
+                yield json.loads(line)["text"]
+            except (json.JSONDecodeError, KeyError):
+                # 坏行跳过，不让一行脏数据毁掉整个训练
+                continue
 
 
 def build_tokenizer() -> Tokenizer:
@@ -62,25 +69,31 @@ def build_tokenizer() -> Tokenizer:
       pre_tokenizers.ByteLevel()            → 按字节预切分，中文也能处理
       decoders.ByteLevel()                  → 解码器，跟预切分配套
     """
-    # TODO: 在这里实现
-    raise NotImplementedError()
+    tokenizer = Tokenizer(models.BPE(unk_token="<unk>"))
+    tokenizer.normalizer = NFKC()          # 全角转半角、统一编码形式
+    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer.decoder = decoders.ByteLevel()
+    return tokenizer
 
 
-def train(tokenizer: Tokenizer, texts, vocab_size: int) -> None:
+def train(tokenizer: Tokenizer, texts, vocab_size: int, length: int = None) -> None:
     """
     喂语料训练
 
-    实现提示：
-        trainer = trainers.BpeTrainer(
-            vocab_size=vocab_size,
-            special_tokens=SPECIAL_TOKENS,
-            min_frequency=2,          # 出现少于 2 次的组合不合并
-            show_progress=True,
-        )
-        tokenizer.train_from_iterator(texts, trainer=trainer)
+    参数:
+        length: 语料总字符数，**只用来显示进度条**，可以不传
     """
-    # TODO: 在这里实现
-    raise NotImplementedError()
+    trainer = trainers.BpeTrainer(
+        vocab_size=vocab_size,
+        special_tokens=SPECIAL_TOKENS,
+        min_frequency=2,                          # 出现少于 2 次的组合不合并
+        show_progress=True,
+        # 把 256 个字节全部放进初始词表。
+        # 好处：任何字符（生僻字、emoji、乱码）都能被拆成字节表示，
+        #       永远不会出现 <unk> —— 这也是 GPT 系列处理多语言的办法。
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+    )
+    tokenizer.train_from_iterator(texts, trainer=trainer, length=length)
 
 
 def save_and_test(tokenizer: Tokenizer, save_dir: str) -> None:
@@ -112,7 +125,7 @@ def main():
     tokenizer = build_tokenizer()
 
     print(f"训练中（目标词表 {VOCAB_SIZE}）...")
-    train(tokenizer, texts, VOCAB_SIZE)
+    train(tokenizer, texts, VOCAB_SIZE, length=os.path.getsize(DATA_PATH))
 
     print("保存并验证...")
     save_and_test(tokenizer, SAVE_DIR)

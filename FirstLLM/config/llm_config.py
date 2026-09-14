@@ -23,7 +23,7 @@ class ModelConfig:
     n_layers: int = 8           # 叠几层 Decoder Layer
     n_heads: int = 8            # 查询头数量（Q 的头）
     n_kv_heads: int = 4         # 键值头数量（K/V 的头）—— 比 n_heads 少就是 GQA
-    vocab_size: int = 6400      # 词表大小，要跟分词器训练时设的一致！
+    vocab_size: int = 16000     # 词表大小，要跟分词器训练时设的一致！
     max_seq_len: int = 512      # 最长能处理多少个 token
     dropout: float = 0.0        # 丢弃率，小模型一般设 0
 
@@ -83,12 +83,12 @@ class TrainConfig:
                                      # 等效 batch = 8 × 16 = 128
     warmup_ratio: float = 0.03       # 前 3% 的步数用来预热学习率
     log_interval: int = 50           # 每多少步打印一次 loss
-    save_interval: int = 1000        # 每多少步存一次模型
+    save_interval: int = 200         # 每多少步存一次模型
 
     # ---- 工程 ----
     device: str = "cuda"             # 有显卡就用 cuda
     dtype: str = "bfloat16"          # 混合精度，3050 支持 bf16
-    num_workers: int = 2             # 数据加载进程数，Windows 别设太大
+    num_workers: int = 4             # 数据加载进程数（i5-11400H 是 6 核，开到 4 合适）
     out_dir: str = "ckpt"            # 模型存哪儿
 
 
