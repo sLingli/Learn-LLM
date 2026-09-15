@@ -89,7 +89,12 @@ class TrainConfig:
     device: str = "cuda"             # 有显卡就用 cuda
     dtype: str = "bfloat16"          # 混合精度，3050 支持 bf16
     num_workers: int = 4             # 数据加载进程数（i5-11400H 是 6 核，开到 4 合适）
-    out_dir: str = "ckpt"            # 模型存哪儿
+    out_dir: str = "ckpt"
+
+    # ---- 断点续训 ----
+    # True：如果 ckpt/ 里已有训练好的权重，就加载它接着训（continue pre-training）
+    # False：不管有没有旧权重，一律从随机初始化开始
+    resume: bool = True            # 模型存哪儿
 
 
 # ============================================================

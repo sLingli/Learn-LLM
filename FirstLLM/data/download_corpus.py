@@ -32,7 +32,7 @@ from datasets import load_dataset
 # ============================================================
 # 配置
 # ============================================================
-NUM_ARTICLES = 10000      # 取多少篇文章
+NUM_ARTICLES = 50000      # 取多少篇文章
 CHUNK_SIZE = 512          # 每块多少字（跟训练时的 max_seq_len 对齐）
 MIN_CHUNK = 50            # 太短的块丢掉，没有学习价值
 OUTPUT = "data/processed/pretrain.jsonl"

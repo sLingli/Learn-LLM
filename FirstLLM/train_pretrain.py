@@ -175,6 +175,15 @@ def main():
     model = MiniLLaMA(model_cfg).to(device)
     print(f"参数量：{model.count_parameters()/1e6:.2f} M")
 
+    # 1.5 断点续训：如果之前训过，加载权重接着训，而不是从随机初始化重来
+    #     这叫 continue pre-training —— 结构没变的话，旧权重的知识是可以带过来的
+    resume_path = os.path.join(cfg.out_dir, "pretrain_final.pth")
+    if cfg.resume and os.path.exists(resume_path):
+        print(f"检测到已有模型，加载后继续训练：{resume_path}")
+        model.load_state_dict(torch.load(resume_path, map_location=device))
+    else:
+        print("从头开始训练（没找到已有模型，或 resume=False）")
+
     # 2. 造数据
     from tokenizers import Tokenizer
 
