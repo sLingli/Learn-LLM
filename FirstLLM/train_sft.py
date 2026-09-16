@@ -38,16 +38,36 @@ def main():
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--lr", type=float, default=2e-5,
                         help="注意比预训练小一个数量级")
+    parser.add_argument("--resume", type=str, default="ckpt/sft_latest.pth",
+                        help="如果这个文件存在，就从它接着训（断电续训用）")
     args = parser.parse_args()
 
     cfg = ModelConfig()
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    # 1. 造模型并加载预训练权重
+    # 1. 造模型
     model = MiniLLaMA(cfg).to(device)
-    state = torch.load(args.ckpt, map_location=device)
-    model.load_state_dict(state, strict=False)
-    print(f"已加载预训练权重：{args.ckpt}")
+
+    # 1.5 加载权重 —— 断点续训的关键
+    #     优先顺序：SFT 的续训点 > 预训练权重
+    #     这样中途断电/关掉，下次跑会从上次的进度继续，不会白跑
+    start_step = 0
+    if os.path.exists(args.resume):
+        print(f"检测到 SFT 断点，继续训练：{args.resume}")
+        ckpt = torch.load(args.resume, map_location=device)
+    else:
+        print(f"从预训练权重开始：{args.ckpt}")
+        ckpt = torch.load(args.ckpt, map_location=device)
+
+    # 兼容两种格式：
+    #   纯 state_dict          —— 预训练的 checkpoint
+    #   {"model":…, "step":…}  —— SFT 的断点（额外记了训到第几步）
+    if isinstance(ckpt, dict) and "model" in ckpt:
+        model.load_state_dict(ckpt["model"], strict=False)
+        start_step = ckpt.get("step", 0)
+        print(f"从第 {start_step} 步继续")
+    else:
+        model.load_state_dict(ckpt, strict=False)
 
     # 2. 数据（SFTDataset 会自动把提问部分遮掉）
     from tokenizers import Tokenizer
@@ -78,7 +98,7 @@ def main():
     print(f"总步数：{total_steps:,}    学习率：{args.lr}")
 
     model.train()
-    step = 0
+    step = start_step          # 断点续训时从上次的步数接着数
     running_loss = 0.0
 
     for epoch in range(1, args.epochs + 1):
@@ -125,9 +145,16 @@ def main():
                                f"loss={avg:.4f}   ppl={math.exp(avg):.1f}   lr={lr:.2e}")
                     running_loss = 0.0
 
-                if step % 200 == 0:
-                    torch.save(model.state_dict(), f"ckpt/sft_step{step}.pth")
-                    pbar.write(f"已保存：ckpt/sft_step{step}.pth")
+                # 每 100 步存一次断点（约 15 分钟一次）
+                #
+                # 注意这里的小技巧：先写临时文件，再原子改名。
+                # 万一正好在保存时断电，sft_latest.pth 还是完整的旧版本，
+                # 不会被写坏。这叫「原子写入」，服务器上存 checkpoint 都这么干。
+                if step % 100 == 0:
+                    tmp = "ckpt/sft_latest.tmp"
+                    torch.save({"model": model.state_dict(), "step": step}, tmp)
+                    os.replace(tmp, "ckpt/sft_latest.pth")
+                    pbar.write(f"已保存断点：ckpt/sft_latest.pth  (step {step})")
 
     # 5. 保存
     save_path = "ckpt/sft_final.pth"
