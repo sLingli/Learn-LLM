@@ -51,11 +51,17 @@ def parse(text: str):
         # 然后转成数字：
         return [(int(a), float(b)) for a, b in matches]
     """
-    # 找一个"数字/9124 ... loss=小数"的组合
-    # 用 rf"" 是因为要把 TOTAL_BATCHES 塞进正则里
-    pattern = rf"(\d+)/{TOTAL_BATCHES}.*?loss=([\d.]+)"
+    # 优先匹配训练脚本输出的「纯文本行」（比进度条可靠得多）：
+    #     step  240/2082   loss=6.0534   ppl=425.3   lr=3.24e-04
+    pattern = r"step\s+(\d+)/(\d+)\s+loss=([\d.]+)(?:\s+ppl=([\d.]+))?"
     matches = re.findall(pattern, text)
-    return [(int(a), float(b)) for a, b in matches]
+    if matches:
+        return [(int(a), float(c), float(d) if d else None)
+                for a, b, c, d in matches]
+
+    # 兜底：匹配 tqdm 进度条（老格式，没有 ppl）
+    pattern2 = rf"(\d+)/{TOTAL_BATCHES}.*?loss=([\d.]+)"
+    return [(int(a), float(b), None) for a, b in re.findall(pattern2, text)]
 
 
 def show(records):
@@ -95,13 +101,14 @@ def show(records):
         print("=" * 52)
         return
 
-    pos, loss = records[-1]
-    pct = pos / TOTAL_BATCHES * 100
+    pos, loss, ppl = records[-1]
 
     print("=" * 52)
-    print(f"  进度   {pos:>5} / {TOTAL_BATCHES}    ({pct:5.1f}%)")
-    print(f"  loss   {loss:.4f}")
-    print(f"  采样点 {len(records)} 个")
+    print(f"  当前步数  {pos}")
+    print(f"  loss      {loss:.4f}")
+    if ppl is not None:
+        print(f"  PPL       {ppl:.1f}   （平均在几个词里犹豫）")
+    print(f"  采样点    {len(records)} 个")
     print("=" * 52)
     print()
 

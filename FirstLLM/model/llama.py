@@ -506,13 +506,17 @@ class MiniLLaMA(nn.Module):
         return logits, loss
 
     @torch.no_grad()
-    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None,
+                 repetition_penalty=1.0):
         """
         自回归生成：一个 token 一个 token 往外吐
 
         idx:        (B, T) 起始 token
         temperature: 越小越保守，越大越随机
         top_k:      只在概率最高的 k 个里挑，避免抽到乱七八糟的
+        repetition_penalty:
+                    重复惩罚。1.0 = 不惩罚；>1.0 = 已经出现过的词会被降分。
+                    常用 1.1 ~ 1.3，太大会导致语句不通顺。
         """
         for _ in range(max_new_tokens):
             # ---- ① 截断 ----
@@ -525,13 +529,31 @@ class MiniLLaMA(nn.Module):
             logits = self(idx_cond)              # (B, T, V)
             logits = logits[:, -1, :]            # (B, V)  只取最后一个位置
 
-            # ---- ③ 温度 ----
+            # ---- ③ 重复惩罚 ----
+            # 思路：把「在这句话里已经出现过的 token」的分数压低，
+            #       逼模型去选没说过的话。
+            #
+            # 为什么正负分要分开处理？
+            #   正分：除以 penalty → 变小（比如 4.0 / 1.2 = 3.33）
+            #   负分：乘 penalty   → 变得更负（比如 -2.0 × 1.2 = -2.4）
+            #   如果统一除以 penalty，负分反而会被"抬上来"，效果就反了。
+            if repetition_penalty != 1.0:
+                for b in range(idx.size(0)):
+                    seen = torch.unique(idx[b])          # 这条序列里出现过的 token
+                    score = logits[b, seen]
+                    logits[b, seen] = torch.where(
+                        score < 0,
+                        score * repetition_penalty,
+                        score / repetition_penalty,
+                    )
+
+            # ---- ④ 温度 ----
             # 除以 temperature：
             #   temperature < 1 → logits 被放大 → 概率分布更尖锐 → 更保守
             #   temperature > 1 → logits 被压平 → 分布更均匀 → 更随机
             logits = logits / temperature
 
-            # ---- ④ top_k 过滤 ----
+            # ---- ⑤ top_k 过滤 ----
             # 只在概率最高的 k 个候选里挑，其余直接设成 -inf（softmax 后变 0）
             # 作用：避免偶尔抽到概率极低的离谱 token
             if top_k is not None:
@@ -540,13 +562,13 @@ class MiniLLaMA(nn.Module):
                 # v[:, [-1]] 是第 k 大的那个值，比它小的全部踢掉
                 logits = logits.masked_fill(logits < v[:, [-1]], float("-inf"))
 
-            # ---- ⑤ 转成概率并采样 ----
+            # ---- ⑥ 转成概率并采样 ----
             # 注意这里不是取 argmax（那样每次结果都一样，很死板），
             # 而是按概率「掷骰子」，所以同样的问题每次回答会略有不同
             probs = F.softmax(logits, dim=-1)
             idx_next = torch.multinomial(probs, num_samples=1)   # (B, 1)
 
-            # ---- ⑥ 把新 token 接到序列末尾，进入下一轮 ----
+            # ---- ⑦ 把新 token 接到序列末尾，进入下一轮 ----
             idx = torch.cat((idx, idx_next), dim=1)
 
         return idx

@@ -139,13 +139,21 @@ def train_one_epoch(model, dataloader, optimizer, cfg: TrainConfig,
 
             if step % cfg.log_interval == 0:
                 avg_loss = running_loss / cfg.log_interval
-                pbar.set_postfix({"loss": f"{avg_loss:.4f}", "lr": f"{lr:.2e}"})
+
+                # 困惑度 PPL = e^loss。
+                # 含义：模型平均在几个候选词之间犹豫（比 loss 直观得多）。
+                # 初始时 PPL 正好等于词表大小，说明它在"全词表瞎猜"。
+                ppl = math.exp(avg_loss)
+
+                pbar.set_postfix({"loss": f"{avg_loss:.4f}",
+                                  "ppl": f"{ppl:.1f}",
+                                  "lr": f"{lr:.2e}"})
 
                 # 除了进度条上那行 postfix，再单独写一行纯文本进日志。
                 # 为什么？因为进度条那行会被 tqdm 不断覆盖/重写，
                 # 而这行是实打实的一行，监视器读起来更可靠。
                 pbar.write(f"step {step:>4}/{total_steps}   "
-                           f"loss={avg_loss:.4f}   lr={lr:.2e}")
+                           f"loss={avg_loss:.4f}   ppl={ppl:.1f}   lr={lr:.2e}")
 
                 running_loss = 0.0
 

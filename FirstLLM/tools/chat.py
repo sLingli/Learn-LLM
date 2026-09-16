@@ -41,6 +41,8 @@ def main():
     parser.add_argument("--temp", type=float, default=0.8, help="温度")
     parser.add_argument("--topk", type=int, default=10, help="top-k")
     parser.add_argument("--len", type=int, default=60, help="最多续写多少 token")
+    parser.add_argument("--rep", type=float, default=1.15,
+                        help="重复惩罚：1.0=不惩罚，1.1~1.3 常用，太大会不通顺")
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -55,7 +57,8 @@ def main():
     print()
     print("=" * 58)
     print(f"  模型就绪（{model.count_parameters()/1e6:.1f}M 参数，{device}）")
-    print(f"  温度={args.temp}  top_k={args.topk}  最多续写 {args.len} token")
+    print(f"  温度={args.temp}  top_k={args.topk}  "
+          f"重复惩罚={args.rep}  最多续写 {args.len} token")
     print("=" * 58)
     print()
     print("  给它一个开头，它往下写。输入 q 退出。")
@@ -88,6 +91,7 @@ def main():
                 max_new_tokens=args.len,
                 temperature=args.temp,
                 top_k=args.topk,
+                repetition_penalty=args.rep,
             )
 
         text = tokenizer.decode(out[0].tolist())
