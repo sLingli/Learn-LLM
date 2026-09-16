@@ -32,8 +32,6 @@ ckpt/
 FirstLLM/data/raw/
 FirstLLM/data/processed/
 
-# 分词器文件不大（几 MB），想一起管理就删掉下面这行
-FirstLLM/tokenizer/
 
 # ============================================================
 #  训练日志与各类工具缓存
