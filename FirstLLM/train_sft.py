@@ -50,13 +50,84 @@ def main():
     print(f"已加载预训练权重：{args.ckpt}")
 
     # 2. 数据（SFTDataset 会自动把提问部分遮掉）
-    # TODO: 加载 tokenizer 和 SFTDataset
+    from tokenizers import Tokenizer
+    from data.dataset import collate_fn
+
+    tokenizer = Tokenizer.from_file("tokenizer/tokenizer.json")
+    dataset = SFTDataset(args.data, tokenizer, cfg.max_seq_len)
+    dataloader = DataLoader(
+        dataset,
+        batch_size=16,
+        shuffle=True,
+        num_workers=4,
+        collate_fn=collate_fn,            # 按本批最长补齐
+        pin_memory=(device == "cuda"),
+    )
+    print(f"数据集：{len(dataset):,} 条")
 
     # 3. 优化器，学习率比预训练小
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.1)
 
-    # 4. 训练循环（跟预训练那五步一样）
-    # TODO: 照着 train_pretrain.py 写
+    # 4. 训练循环（跟预训练那五步一样，只有 loss 的 mask 不同）
+    import math
+    from tqdm import tqdm
+
+    total_steps = (len(dataloader) // 4) * args.epochs   # 每 4 个 batch 更新一次
+    warmup_steps = max(1, int(total_steps * 0.03))
+
+    print(f"总步数：{total_steps:,}    学习率：{args.lr}")
+
+    model.train()
+    step = 0
+    running_loss = 0.0
+
+    for epoch in range(1, args.epochs + 1):
+        pbar = tqdm(dataloader, desc=f"Epoch {epoch}")
+
+        for i, (X, Y, loss_mask) in enumerate(pbar):
+            X = X.to(device)
+            Y = Y.to(device)
+            loss_mask = loss_mask.to(device)
+
+            # 混合精度（跟预训练一样，能快一倍多）
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
+                                enabled=(device == "cuda")):
+                logits, loss = model(X, Y, loss_mask)
+
+            loss = loss / 4                    # 梯度累积 4 步
+            loss.backward()
+
+            if (i + 1) % 4 == 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+
+                # 学习率：warmup 上升到 args.lr，之后余弦降到 1/10
+                if step < warmup_steps:
+                    lr = args.lr * step / warmup_steps
+                else:
+                    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+                    lr = args.lr * 0.1 + 0.45 * args.lr * (
+                        1 + math.cos(math.pi * progress))
+                for g in optimizer.param_groups:
+                    g["lr"] = lr
+
+                optimizer.step()
+                optimizer.zero_grad()
+
+                step += 1
+                running_loss += loss.item() * 4
+
+                if step % 20 == 0:
+                    avg = running_loss / 20
+                    pbar.set_postfix({"loss": f"{avg:.4f}",
+                                      "ppl": f"{math.exp(avg):.1f}",
+                                      "lr": f"{lr:.2e}"})
+                    pbar.write(f"step {step:>4}/{total_steps}   "
+                               f"loss={avg:.4f}   ppl={math.exp(avg):.1f}   lr={lr:.2e}")
+                    running_loss = 0.0
+
+                if step % 200 == 0:
+                    torch.save(model.state_dict(), f"ckpt/sft_step{step}.pth")
+                    pbar.write(f"已保存：ckpt/sft_step{step}.pth")
 
     # 5. 保存
     save_path = "ckpt/sft_final.pth"

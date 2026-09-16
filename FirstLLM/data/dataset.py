@@ -173,12 +173,62 @@ class SFTDataset(Dataset):
           2. 在 input_ids 里滑动找匹配 a_seq 的位置
           3. 从匹配结束处开始，一直标 1，直到遇到 eos（<|im_end|>）
         """
-        # TODO: 在这里实现
-        raise NotImplementedError()
+        mask = [0] * len(input_ids)
+
+        # ① 把「助手开场标记」也编码成 id，这样才能在序列里找它
+        a_seq = self.tokenizer.encode("<|im_start|>assistant\n").ids
+        n = len(a_seq)
+
+        # ② 滑窗找匹配位置
+        start = None
+        for i in range(len(input_ids) - n + 1):
+            if input_ids[i:i + n] == a_seq:
+                start = i + n          # 匹配结束处 = 回答内容的开头
+                break
+
+        if start is None:
+            # 没找到标记（数据格式不对），整条都不学
+            return mask
+
+        # ③ 从回答开头，一路标到结尾
+        #     包含最后的 <|im_end|> —— 要让模型学会「什么时候该停」
+        for j in range(start, len(mask)):
+            mask[j] = 1
+
+        return mask
 
     def __getitem__(self, index: int):
-        # TODO: 照 PretrainDataset 的流程写，但 loss_mask 换成 _build_loss_mask
-        raise NotImplementedError()
+        # 1. 定位到那一行
+        with open(self.data_path, "rb") as f:
+            f.seek(self._offsets[index])
+            line = f.readline().decode("utf-8")
+
+        item = json.loads(line)
+        conversations = item["conversations"]
+
+        # 2. 按模板拼成一段完整的文本
+        #    拼完长这样：
+        #      <|im_start|>user
+        #      什么是生物信息学？<|im_end|>
+        #      <|im_start|>assistant
+        #      它是研究生物数据的交叉学科。<|im_end|>
+        text = ""
+        for turn in conversations:
+            text += f"<|im_start|>{turn['role']}\n{turn['content']}<|im_end|>\n"
+
+        # 3. 编码 + 截断
+        input_id = self.tokenizer.encode(text).ids[: self.max_length]
+
+        # 4. 生成 loss_mask（关键一步：只学回答部分）
+        loss_mask = self._build_loss_mask(input_id)
+
+        # 5. 错位一位，切出 X / Y
+        input_id = np.array(input_id)
+        X = input_id[:-1].astype(np.int64)
+        Y = input_id[1:].astype(np.int64)
+        loss_mask = np.array(loss_mask[1:]).astype(np.int64)
+
+        return torch.from_numpy(X), torch.from_numpy(Y), torch.from_numpy(loss_mask)
 
 
 def build_sft_jsonl(raw_pairs, save_path: str):
@@ -191,5 +241,12 @@ def build_sft_jsonl(raw_pairs, save_path: str):
     实现提示：
         遍历 raw_pairs，每条拼成上面的结构，json.dumps 写一行
     """
-    # TODO: 在这里实现
-    raise NotImplementedError()
+    with open(save_path, "w", encoding="utf-8") as f:
+        for question, answer in raw_pairs:
+            record = {
+                "conversations": [
+                    {"role": "user", "content": question},
+                    {"role": "assistant", "content": answer},
+                ]
+            }
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
