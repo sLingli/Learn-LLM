@@ -136,9 +136,11 @@ def main():
                 step += 1
                 running_loss += loss.item() * 4
 
-                if step % 20 == 0:
-                    avg = running_loss / 20
-                    pbar.set_postfix({"loss": f"{avg:.4f}",
+                # 每 5 步报一次（约 35 秒），不用干等
+                if step % 5 == 0:
+                    avg = running_loss / 5
+                    pbar.set_postfix({"step": f"{step}",
+                                      "loss": f"{avg:.4f}",
                                       "ppl": f"{math.exp(avg):.1f}",
                                       "lr": f"{lr:.2e}"})
                     pbar.write(f"step {step:>4}/{total_steps}   "
