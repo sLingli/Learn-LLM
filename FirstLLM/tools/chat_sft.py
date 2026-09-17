@@ -97,6 +97,8 @@ def main():
     parser.add_argument("--topk", type=int, default=10, help="top-k")
     parser.add_argument("--rep", type=float, default=1.15, help="重复惩罚")
     parser.add_argument("--len", type=int, default=256, help="最多生成多少 token")
+    parser.add_argument("--ckpt", type=str, default=CKPT,
+                        help="模型权重路径（可指定 dpo_final.pth 对比效果）")
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -105,12 +107,13 @@ def main():
     tokenizer = Tokenizer.from_file(TOKENIZER)
     cfg = ModelConfig()
     model = MiniLLaMA(cfg).to(device)
-    model.load_state_dict(torch.load(CKPT, map_location=device))
+    model.load_state_dict(torch.load(args.ckpt, map_location=device))
     model.eval()
 
     print()
     print("=" * 60)
-    print(f"  SFT 模型就绪（{model.count_parameters()/1e6:.1f}M 参数，{device}）")
+    print(f"  模型就绪：{args.ckpt}")
+    print(f"  {model.count_parameters()/1e6:.1f}M 参数，{device}")
     print(f"  温度={args.temp}  top_k={args.topk}  重复惩罚={args.rep}")
     print("=" * 60)
 
