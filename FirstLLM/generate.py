@@ -35,13 +35,17 @@ def main():
                         help="越小越保守，越大越天马行空")
     parser.add_argument("--top_k", type=int, default=8)
     parser.add_argument("--max_new_tokens", type=int, default=200)
+    parser.add_argument("--rep", type=float, default=1.15,
+                        help="重复惩罚，1.0=不惩罚")
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model, cfg = load_model(args.ckpt, device)
     print(f"模型加载完成（{model.count_parameters()/1e6:.1f}M 参数）")
 
-    # TODO: 加载 tokenizer
+    # 加载分词器
+    from tokenizers import Tokenizer
+    tokenizer = Tokenizer.from_file("tokenizer/tokenizer.json")
 
     print("\n输入 q 退出\n")
     while True:
@@ -52,20 +56,40 @@ def main():
             user_input = input("续写开头：")
         if user_input.strip().lower() == "q":
             break
+        if not user_input.strip():
+            continue
 
         # ---- 2. 拼成模型认识的格式 ----
-        # chat 模式要套对话模板（跟训练时保持一致！否则效果会很差）：
-        #     <|im_start|>user
-        #     你的问题<|im_end|>
-        #     <|im_start|>assistant
-        # TODO: 在这里拼 prompt
+        # chat 模式必须套对话模板，而且格式要跟训练时一模一样！
+        # 差一个换行都会让效果明显变差 —— 这是小模型最敏感的地方。
+        if args.mode == "chat":
+            prompt = (f"<|im_start|>user\n{user_input}<|im_end|>\n"
+                      f"<|im_start|>assistant\n")
+        else:
+            prompt = user_input
 
         # ---- 3. 编码并生成 ----
-        # TODO: tokenizer.encode(prompt).ids → tensor → model.generate()
+        ids = torch.tensor([tokenizer.encode(prompt).ids], device=device)
+        with torch.no_grad():
+            out = model.generate(
+                ids,
+                max_new_tokens=args.max_new_tokens,
+                temperature=args.temperature,
+                top_k=args.top_k,
+                repetition_penalty=args.rep,
+            )
 
         # ---- 4. 解码打印 ----
-        # TODO: tokenizer.decode(output_ids)
-        pass
+        # 注意 skip_special_tokens=False：不然看不到 <|im_end|>，就没法截断
+        text = tokenizer.decode(out[0].tolist(), skip_special_tokens=False)
+
+        if args.mode == "chat":
+            # 只取 assistant 之后的内容，并且遇到结束符就截断
+            answer = text.split("<|im_start|>assistant")[-1]
+            answer = answer.split("<|im_end|>")[0].strip()
+            print(f"AI：{answer}\n")
+        else:
+            print(f"续写：{text}\n")
 
 
 # ============================================================
