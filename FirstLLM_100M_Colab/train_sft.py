@@ -1,22 +1,20 @@
 """
-FirstLLM 100M  SFT 监督微调脚本
+FirstLLM 100M (Colab 满血一代对照组) SFT 监督微调脚本
 ======================================================
 
 与原版 FirstLLM/train_sft.py 保持完全相同的算法与 loss_mask 逻辑，
-仅补齐命令行 --batch-size / --accum-steps / --num-workers 松绑参数，
-并保存完整断点（model + optimizer + step）以便 Colab 上稳定快速跑完。
-
-用法示例：
-    python train_sft.py --ckpt ckpt/pretrain_final.pth
-    # 或用验证集最优底座：
-    python train_sft.py --ckpt ckpt/pretrain_best.pth --batch-size 32 --accum-steps 2
+补齐命令行 --batch-size / --accum-steps / --num-workers 松绑参数、
+完整优化器断点保存以及 logs/train_sft.log + logs/sft_metrics.jsonl 双轨日志记录。
 """
 
 import argparse
+from datetime import datetime
 import gc
+import json
 import math
 import os
 import sys
+import time
 import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -39,6 +37,13 @@ class Tee:
     def flush(self):
         for s in self.streams:
             s.flush()
+
+
+def fmt_duration(seconds: float) -> str:
+    s = max(0, int(seconds))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h:02d}h{m:02d}m{sec:02d}s"
 
 
 def atomic_save(obj, path: str) -> None:
@@ -67,8 +72,14 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     os.makedirs(args.out_dir, exist_ok=True)
     os.makedirs("logs", exist_ok=True)
-    _log_file = open("logs/train_sft.log", "a" if not args.no_resume else "w", encoding="utf-8", buffering=1)
+    log_mode = "a" if not args.no_resume else "w"
+    _log_file = open("logs/train_sft.log", log_mode, encoding="utf-8", buffering=1)
+    _metrics_file = open("logs/sft_metrics.jsonl", log_mode, encoding="utf-8", buffering=1)
     sys.stdout = Tee(sys.stdout, _log_file)
+
+    def log_metric(record: dict) -> None:
+        record["ts"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _metrics_file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     # 1. 造模型（100M）
     model = MiniLLaMA(cfg).to(device)
@@ -110,6 +121,7 @@ def main():
         collate_fn=collate_fn,
         pin_memory=(device == "cuda"),
     )
+    print(f"启动时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"数据集：{len(dataset):,} 条 | 参数量：{model.count_parameters()/1e6:.2f}M")
 
     total_steps = max(1, (len(dataloader) // args.accum_steps) * args.epochs)
@@ -120,16 +132,23 @@ def main():
 
     model.train()
     step = start_step
-    running_loss = 0.0
     stop_early = False
+    t_start = time.perf_counter()
 
     for epoch in range(1, args.epochs + 1):
-        pbar = tqdm(dataloader, desc=f"SFT Epoch {epoch}")
+        pbar = tqdm(dataloader, desc=f"SFT Epoch {epoch}", file=sys.stderr)
         optimizer.zero_grad(set_to_none=True)
         micro = 0
         step_loss = 0.0
+        step_ans_tokens = 0
+        win_steps = 0
+        win_loss = 0.0
+        win_gnorm = 0.0
+        win_tokens = 0
+        t_win = time.perf_counter()
 
         for X, Y, loss_mask in pbar:
+            ans_toks = int(loss_mask.sum().item())
             X = X.to(device, non_blocking=True)
             Y = Y.to(device, non_blocking=True)
             loss_mask = loss_mask.to(device, non_blocking=True)
@@ -138,11 +157,12 @@ def main():
                 _, loss = model(X, Y, loss_mask)
 
             step_loss += loss.item()
+            step_ans_tokens += ans_toks
             (loss / args.accum_steps).backward()
             micro += 1
 
             if micro == args.accum_steps:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                gnorm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0))
                 if step < warmup_steps:
                     lr = args.lr * (step + 1) / warmup_steps
                 else:
@@ -155,18 +175,44 @@ def main():
                 optimizer.zero_grad(set_to_none=True)
 
                 step += 1
-                running_loss += step_loss / args.accum_steps
+                win_steps += 1
+                win_loss += step_loss / args.accum_steps
+                win_gnorm += gnorm
+                win_tokens += step_ans_tokens
                 step_loss = 0.0
+                step_ans_tokens = 0
                 micro = 0
 
                 if step % 20 == 0 or step == 1:
-                    denom = 1 if step == 1 else 20
-                    avg = running_loss / denom
+                    dt = max(1e-4, time.perf_counter() - t_win)
+                    avg = win_loss / max(1, win_steps)
+                    avg_gn = win_gnorm / max(1, win_steps)
+                    ppl = math.exp(min(20.0, avg))
+                    tps = win_tokens / dt
+                    elapsed = time.perf_counter() - t_start
                     pbar.set_postfix({"step": step, "loss": f"{avg:.4f}", "lr": f"{lr:.2e}"})
-                    pbar.write(f"step {step:>4}/{total_steps}   loss={avg:.4f}   "
-                               f"ppl={math.exp(min(20, avg)):.2f}   lr={lr:.2e}")
+                    print(
+                        f"step {step:>4}/{total_steps} | loss={avg:.4f} ppl={ppl:>6.2f} | "
+                        f"lr={lr:.2e} gnorm={avg_gn:.2f} | ans_tok/s={tps/1e3:.1f}k | {fmt_duration(elapsed)}",
+                        flush=True,
+                    )
+                    log_metric({
+                        "event": "sft",
+                        "epoch": epoch,
+                        "step": step,
+                        "loss": round(avg, 5),
+                        "ppl": round(ppl, 2),
+                        "lr": lr,
+                        "grad_norm": round(avg_gn, 4),
+                        "ans_tok_per_s": round(tps, 1),
+                        "elapsed_s": round(elapsed, 1),
+                    })
                     if step % 20 == 0:
-                        running_loss = 0.0
+                        win_steps = 0
+                        win_loss = 0.0
+                        win_gnorm = 0.0
+                        win_tokens = 0
+                        t_win = time.perf_counter()
 
                 if step % 200 == 0:
                     atomic_save(
@@ -182,7 +228,7 @@ def main():
 
     final_path = os.path.join(args.out_dir, "sft_final.pth")
     atomic_save(model.state_dict(), final_path)
-    print(f"\nSFT 完成！模型已保存：{final_path}")
+    print(f"\nSFT 完成！总耗时：{fmt_duration(time.perf_counter() - t_start)} | 模型已保存：{final_path}")
 
 
 if __name__ == "__main__":

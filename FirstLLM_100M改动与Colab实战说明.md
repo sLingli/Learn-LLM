@@ -97,10 +97,14 @@
    * `ckpt/pretrain_final.pth`（**约 400 MB**）：纯模型权重，完整跑完最后一轮时保存。
 4. **CPU 安全加载防显存泄漏**
    * `torch.load(last_ckpt_path, map_location="cpu")` $\to$ 还原权重和优化器 $\to$ 立刻 `del ckpt; gc.collect(); torch.cuda.empty_cache()`。本地 4GB 3050 冒烟实测已证实，续训前后峰值显存纹丝不动（1.90 GB）。
-5. **精准监控 + `--max-steps` 摸底开关**
+5. **全维度工业级观测（双轨日志：`train_pretrain.log` + `metrics.jsonl`）**
    * 修复余弦公式为 `min_lr + 0.5 * (lr - min_lr) * (1 + cos)`；
-   * 日志实时输出 `loss / ppl / lr / tok/s / seen(B) / vram(G)`；
-   * 加上 `--max-steps 40 --no-resume --no-save` 就能在正式开训前花 2 分钟测出 A100 的真实 `tok/s`。
+   * 同步输出人类易读的 `logs/train_pretrain.log` 与每行一条 JSON 的 `logs/metrics.jsonl`（方便后续直接写脚本画一代 vs 二代对比图），完整记下 **12 项黄金指标**：
+     - 收敛质量：`loss`、`ppl`、`val_loss`、`val_ppl`、`lr`
+     - 训练稳定性心电图：裁剪前梯度范数 `grad_norm_avg / max`、`clip_pct`（触发梯度裁剪的比例）
+     - 硬件与瓶颈抓现行：`tok/s`、**`mfu%`（显卡理论算力利用率）**、**`data%`（GPU 干等 CPU 加载/分词的占比）**、**`pad%`（Padding 补 0 白浪费的矩阵格数占比）**、`vram_live / vram_peak`、`step_ms`
+     - 进度与账单核对：`seen`（累计有效 Token）、`elapsed`（含断网续训累计的总墙上耗时）与绝对时间戳 `ts`；
+   * 加上 `--max-steps 40 --no-resume --no-save` 即可 2 分钟无损测速摸底。
 
 ---
 
@@ -130,8 +134,10 @@
 │    ├── pretrain_final.pth (383MB 最终底座)                           │
 │    ├── sft_final.pth      (383MB 最终对话模型)                       │
 │    └── logs/                                                        │
-│        ├── train_pretrain.log (完整预训练 loss/val/ppl/tok/s 曲线)   │
-│        ├── train_sft.log      (完整 SFT 微调日志)                    │
+│        ├── train_pretrain.log (易读预训练全记录)                     │
+│        ├── metrics.jsonl      (结构化 JSON 指标，一键画对比曲线)     │
+│        ├── train_sft.log      (易读 SFT 微调日志)                    │
+│        ├── sft_metrics.jsonl  (结构化 SFT 指标)                      │
 │        └── eval_chat.txt      (Cell 7 抽测对话原样归档留给二代对比)  │
 └─────────────────────────────────────────────────────────────────────┘
 ```

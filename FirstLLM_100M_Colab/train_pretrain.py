@@ -1,13 +1,14 @@
 """
-FirstLLM 100M (Colab 满血一代对照组) 预训练脚本 —— 支持真断点续训与固定验证集
+FirstLLM 100M (Colab 满血一代对照组) 预训练脚本 —— 真断点续训 + 全维度工业级观测
 ================================================================================
 
 定位说明：
   - model/llama.py 与 data/dataset.py 保持与初代 FirstLLM 100% 字节级一致（故意保留原始瓶颈供二代对比）
-  - 仅在此处补齐长时云端训练必选的两项保命能力：
-      1. 真断点续训（ckpt/pretrain_last.pt 原子写入：完整保存 model + optimizer + step + 已读样本位点）
+  - 仅在此处补齐长时云端训练与二代对比必选的观测与保命能力：
+      1. 真断点续训（ckpt/pretrain_last.pt 原子写入：完整保存 model + optimizer + step + 样本位点 + 累计耗时）
       2. 固定验证集评估（data/processed/val.jsonl → 自动追踪 Val Loss 并保存 ckpt/pretrain_best.pth）
-      3. 实时吞吐观测（tok/s、累计消耗 Tokens、峰值显存）
+      3. 全维度工业级监控（同时输出易读 logs/train_pretrain.log + 机器可画图 logs/metrics.jsonl）：
+         loss / ppl / val_loss / lr / grad_norm / clip% / tok/s / MFU% / data% / pad% / seen(B) / vram / elapsed
 
 用法示例（在 FirstLLM_100M_Colab 目录下）：
   # A100 (40GB) 正式开训（或断网重连后直接再次运行同一条命令即可精准续训！）：
@@ -22,7 +23,9 @@ FirstLLM 100M (Colab 满血一代对照组) 预训练脚本 —— 支持真断�
 
 import argparse
 from dataclasses import asdict
+from datetime import datetime
 import gc
+import json
 import math
 import os
 import sys
@@ -97,9 +100,46 @@ def atomic_save(obj, path: str) -> None:
     os.replace(tmp, path)
 
 
+def fmt_duration(seconds: float) -> str:
+    """把秒格式化成 02h15m08s 方便直接对照 Colab 扣点账单"""
+    s = max(0, int(seconds))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h:02d}h{m:02d}m{sec:02d}s"
+
+
+def detect_gpu_peak_tflops(gpu_name: str) -> float:
+    """常见 GPU 的 BF16/FP16 Dense Tensor Core 理论峰值算力（TFLOPs），用于估算 MFU"""
+    name = (gpu_name or "").upper()
+    if "H100" in name:
+        return 989.0
+    if "H200" in name:
+        return 989.0
+    if "B200" in name:
+        return 2250.0
+    if "A100" in name:
+        return 312.0
+    if "L40" in name:
+        return 181.0
+    if "L4" in name:
+        return 121.0
+    if "T4" in name:
+        return 65.0
+    if "4090" in name:
+        return 330.0
+    if "3090" in name:
+        return 142.0
+    if "3060 TI" in name:
+        return 65.0
+    if "3050" in name:
+        return 25.0
+    return 0.0
+
+
 @torch.no_grad()
-def evaluate(model, val_loader, device: str, max_batches: int) -> float:
-    """在固定验证集上测 Val Loss（评估完自动切回 train 模式）"""
+def evaluate(model, val_loader, device: str, max_batches: int) -> tuple[float, float]:
+    """在固定验证集上测 Val Loss 与评估耗时（评估完自动切回 train 模式）"""
+    t0 = time.perf_counter()
     model.eval()
     total_loss = 0.0
     n_batches = 0
@@ -114,12 +154,12 @@ def evaluate(model, val_loader, device: str, max_batches: int) -> float:
         total_loss += loss.item()
         n_batches += 1
     model.train()
-    return total_loss / max(1, n_batches)
+    return total_loss / max(1, n_batches), time.perf_counter() - t0
 
 
 def parse_args():
     cfg = TrainConfig()
-    parser = argparse.ArgumentParser(description="FirstLLM 100M 预训练（真断点续训版）")
+    parser = argparse.ArgumentParser(description="FirstLLM 100M 预训练（真断点续训 + 全维度观测版）")
     parser.add_argument("--data", type=str, default=cfg.data_path)
     parser.add_argument("--val-data", type=str, default=cfg.val_path)
     parser.add_argument("--out-dir", type=str, default=cfg.out_dir)
@@ -159,18 +199,29 @@ def main():
     os.makedirs("logs", exist_ok=True)
     log_mode = "a" if cfg.resume else "w"
     _log_file = open("logs/train_pretrain.log", log_mode, encoding="utf-8", buffering=1)
+    metrics_path = "logs/metrics.jsonl"
+    _metrics_file = open(metrics_path, log_mode, encoding="utf-8", buffering=1)
     sys.stdout = Tee(sys.stdout, _log_file)
+
+    def log_metric(record: dict) -> None:
+        """实时追加一条结构化 JSON 指标到 logs/metrics.jsonl，方便后续直接画图对比"""
+        record["ts"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _metrics_file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     torch.manual_seed(cfg.seed)
     device = cfg.device if torch.cuda.is_available() else "cpu"
-    print("=" * 64)
-    print(f"  FirstLLM 100M 预训练（Colab 原版对照组 + 真断点续训）")
-    print("=" * 64)
-    print(f"  设备      : {device}")
+    gpu_name = torch.cuda.get_device_name(0) if device == "cuda" else "CPU"
+    gpu_peak_tflops = detect_gpu_peak_tflops(gpu_name) if device == "cuda" else 0.0
+
+    print("=" * 74)
+    print(f"  FirstLLM 100M 预训练（Colab 原版对照组 + 真断点续训 + 全维度观测）")
+    print("=" * 74)
+    print(f"  启动时间  : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"  设备      : {device} ({gpu_name})")
+    vram_total_gb = 0.0
     if device == "cuda":
-        print(f"  显卡      : {torch.cuda.get_device_name(0)}")
-        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-        print(f"  总显存    : {vram_gb:.1f} GB")
+        vram_total_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        print(f"  总显存    : {vram_total_gb:.1f} GB   理论峰值算力(BF16): {gpu_peak_tflops:.0f} TFLOPs")
 
     # 1. 造模型（与一代 FirstLLM 完全相同的 MiniLLaMA）
     model = MiniLLaMA(model_cfg).to(device)
@@ -225,6 +276,7 @@ def main():
     start_sample_idx = 0
     tokens_seen = 0
     best_val_loss = float("inf")
+    prior_elapsed_s = 0.0
 
     if cfg.resume and os.path.exists(last_ckpt_path):
         print(f"  [续训] 检测到真断点，从 CPU 安全加载：{last_ckpt_path}")
@@ -236,26 +288,48 @@ def main():
         start_sample_idx = int(ckpt.get("samples_consumed", 0))
         tokens_seen = int(ckpt.get("tokens_seen", 0))
         best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
+        prior_elapsed_s = float(ckpt.get("elapsed_seconds", 0.0))
         del ckpt
         gc.collect()
         if device == "cuda":
             torch.cuda.empty_cache()
         print(f"  [续训就绪] epoch={start_epoch}, step={global_step:,}/{total_steps:,}, "
               f"跳过已读样本={start_sample_idx:,}, 累计={tokens_seen/1e6:.2f}M tok, "
-              f"历史最优 val={best_val_loss:.4f}")
+              f"已用时={fmt_duration(prior_elapsed_s)}, 历史最优 val={best_val_loss:.4f}")
     else:
         print("  [开局] 从随机初始化开始全新训练")
 
     print(f"  等效 batch: {cfg.batch_size} × {cfg.accumulation_steps} = {cfg.batch_size * cfg.accumulation_steps}")
     print(f"  总优化步数: {total_steps:,}（warmup {warmup_steps:,} 步）")
     print(f"  初始预期  : ln({model_cfg.vocab_size}) ≈ {math.log(model_cfg.vocab_size):.2f}")
-    print("-" * 64)
+    print(f"  结构化日志: {metrics_path}")
+    print("-" * 74)
+
+    log_metric({
+        "event": "run_start",
+        "gpu": gpu_name,
+        "vram_total_gb": round(vram_total_gb, 2),
+        "params": n_params,
+        "batch_size": cfg.batch_size,
+        "accum_steps": cfg.accumulation_steps,
+        "total_steps": total_steps,
+        "resume_step": global_step,
+        "tokens_seen": tokens_seen,
+        "model_cfg": asdict(model_cfg),
+    })
 
     os.makedirs(cfg.out_dir, exist_ok=True)
+    session_t0 = time.perf_counter()
+    last_saved_step = -1
+
+    def total_elapsed_s() -> float:
+        return prior_elapsed_s + (time.perf_counter() - session_t0)
 
     def save_resume_checkpoint(cur_epoch: int, cur_samples: int, tag: str = "定时"):
+        nonlocal last_saved_step
         if args.no_save:
             return
+        t_sv = time.perf_counter()
         payload = {
             "model": model.state_dict(),
             "optimizer": optimizer.state_dict(),
@@ -264,17 +338,40 @@ def main():
             "samples_consumed": cur_samples,
             "tokens_seen": tokens_seen,
             "best_val_loss": best_val_loss,
+            "elapsed_seconds": total_elapsed_s(),
             "seed": cfg.seed,
             "model_cfg": asdict(model_cfg),
         }
         atomic_save(payload, last_ckpt_path)
+        save_s = time.perf_counter() - t_sv
+        last_saved_step = global_step
         print(f"\n  [{tag}断点已保存] {last_ckpt_path} "
-              f"(step={global_step:,}, samples={cur_samples:,}, {tokens_seen/1e6:.2f}M tok)", flush=True)
+              f"(step={global_step:,}, samples={cur_samples:,}, {tokens_seen/1e6:.2f}M tok, 存盘耗时 {save_s:.1f}s)",
+              flush=True)
+        log_metric({
+            "event": "checkpoint",
+            "tag": tag,
+            "step": global_step,
+            "samples_consumed": cur_samples,
+            "tokens_seen": tokens_seen,
+            "elapsed_s": round(total_elapsed_s(), 1),
+            "save_s": round(save_s, 2),
+        })
 
     # 开局验证一次（确认初始 Val Loss 接近 ln(16000) ≈ 9.68）
     if val_loader is not None and global_step == 0:
-        init_val = evaluate(model, val_loader, device, cfg.eval_batches)
-        print(f"  [开局验证] step 0   val_loss={init_val:.4f}   val_ppl={math.exp(min(20, init_val)):.1f}", flush=True)
+        init_val, val_s = evaluate(model, val_loader, device, cfg.eval_batches)
+        init_ppl = math.exp(min(20.0, init_val))
+        print(f"  [开局验证] step 0   val_loss={init_val:.4f}   val_ppl={init_ppl:.1f}   ({val_s:.1f}s)", flush=True)
+        log_metric({
+            "event": "eval",
+            "step": 0,
+            "tokens_seen": 0,
+            "val_loss": round(init_val, 5),
+            "val_ppl": round(init_ppl, 2),
+            "val_s": round(val_s, 2),
+            "elapsed_s": round(total_elapsed_s(), 1),
+        })
 
     model.train()
     stop_early = False
@@ -299,19 +396,33 @@ def main():
                 collate_fn=collate_fn,
             )
 
-            pbar = tqdm(dataloader, desc=f"Epoch {epoch}", file=sys.stdout)
+            pbar = tqdm(dataloader, desc=f"Epoch {epoch}", file=sys.stderr)
             optimizer.zero_grad(set_to_none=True)
 
-            running_loss = 0.0
-            window_tokens = 0
+            # 统计窗口累加器（每 log_interval 步清零一次）
+            window_steps = 0
+            window_loss = 0.0
+            window_valid_tokens = 0
+            window_total_slots = 0
+            window_grad_norm_sum = 0.0
+            window_grad_norm_max = 0.0
+            window_clipped_count = 0
+            window_data_time = 0.0
+
             step_loss_accum = 0.0
-            step_tokens_accum = 0
+            step_valid_tokens = 0
+            step_total_slots = 0
             step_samples_accum = 0
             micro_count = 0
-            t_window = time.time()
+
+            t_window = time.perf_counter()
+            t_iter_start = time.perf_counter()
 
             for X, Y, loss_mask in pbar:
+                window_data_time += time.perf_counter() - t_iter_start
+
                 batch_n = X.size(0)
+                total_slots = X.numel()
                 valid_toks = int(loss_mask.sum().item())
 
                 X = X.to(device, non_blocking=True)
@@ -322,14 +433,17 @@ def main():
                     _, loss = model(X, Y, loss_mask)
 
                 step_loss_accum += loss.item()
-                step_tokens_accum += valid_toks
+                step_valid_tokens += valid_toks
+                step_total_slots += total_slots
                 step_samples_accum += batch_n
                 micro_count += 1
 
                 (loss / cfg.accumulation_steps).backward()
 
                 if micro_count == cfg.accumulation_steps:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+                    # clip_grad_norm_ 返回裁剪前的原始总 L2 范数（训练稳定性的“心电图”）
+                    raw_grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip))
+                    was_clipped = 1 if raw_grad_norm > cfg.grad_clip else 0
 
                     lr = get_lr(global_step, total_steps, cfg.learning_rate, warmup_steps)
                     for param_group in optimizer.param_groups:
@@ -339,60 +453,130 @@ def main():
                     optimizer.zero_grad(set_to_none=True)
 
                     global_step += 1
-                    tokens_seen += step_tokens_accum
-                    window_tokens += step_tokens_accum
+                    tokens_seen += step_valid_tokens
                     committed_samples += step_samples_accum
-                    running_loss += step_loss_accum / cfg.accumulation_steps
+
+                    window_steps += 1
+                    window_loss += step_loss_accum / cfg.accumulation_steps
+                    window_valid_tokens += step_valid_tokens
+                    window_total_slots += step_total_slots
+                    window_grad_norm_sum += raw_grad_norm
+                    window_grad_norm_max = max(window_grad_norm_max, raw_grad_norm)
+                    window_clipped_count += was_clipped
 
                     step_loss_accum = 0.0
-                    step_tokens_accum = 0
+                    step_valid_tokens = 0
+                    step_total_slots = 0
                     step_samples_accum = 0
                     micro_count = 0
 
                     if global_step % cfg.log_interval == 0 or global_step == 1:
-                        dt = max(1e-3, time.time() - t_window)
-                        tps = window_tokens / dt
-                        denom = 1 if global_step == 1 and cfg.log_interval > 1 else cfg.log_interval
-                        avg_loss = running_loss / denom
+                        dt = max(1e-4, time.perf_counter() - t_window)
+                        tps = window_valid_tokens / dt
+                        step_ms = (dt / max(1, window_steps)) * 1000.0
+                        data_pct = min(100.0, window_data_time / dt * 100.0)
+                        pad_pct = (1.0 - window_valid_tokens / max(1, window_total_slots)) * 100.0
+                        avg_loss = window_loss / max(1, window_steps)
                         ppl = math.exp(min(20.0, avg_loss))
+                        avg_gnorm = window_grad_norm_sum / max(1, window_steps)
+                        clip_pct = window_clipped_count / max(1, window_steps) * 100.0
+                        mfu_pct = (6.0 * n_params * tps / (gpu_peak_tflops * 1e12) * 100.0) if gpu_peak_tflops > 0 else 0.0
+                        elapsed_now = total_elapsed_s()
+
+                        vram_live_gb = 0.0
+                        vram_peak_gb = 0.0
                         vram_str = ""
                         if device == "cuda":
-                            peak_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
-                            vram_str = f"   vram={peak_gb:.2f}G"
+                            vram_live_gb = torch.cuda.memory_allocated() / (1024 ** 3)
+                            vram_peak_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
+                            vram_str = f"  vram={vram_live_gb:.1f}/{vram_peak_gb:.1f}G"
+
                         pbar.set_postfix({
                             "step": global_step,
                             "loss": f"{avg_loss:.4f}",
                             "tok/s": f"{tps/1e3:.1f}k",
+                            "data%": f"{data_pct:.0f}%",
                         })
-                        pbar.write(
-                            f"step {global_step:>6}/{total_steps}   "
-                            f"loss={avg_loss:.4f}   ppl={ppl:>6.1f}   lr={lr:.2e}   "
-                            f"tok/s={tps/1e3:>5.1f}k   seen={tokens_seen/1e9:.3f}B{vram_str}"
+                        print(
+                            f"step {global_step:>6}/{total_steps} | "
+                            f"loss={avg_loss:.4f} ppl={ppl:>6.1f} | "
+                            f"lr={lr:.2e} gnorm={avg_gnorm:.2f}(max {window_grad_norm_max:.2f}, clip {clip_pct:>3.0f}%) | "
+                            f"{tps/1e3:>5.1f}k tok/s mfu={mfu_pct:>4.1f}% | "
+                            f"data={data_pct:>4.1f}% pad={pad_pct:>4.1f}% {step_ms:>5.0f}ms/st | "
+                            f"seen={tokens_seen/1e9:.3f}B{vram_str} | {fmt_duration(elapsed_now)}",
+                            flush=True,
                         )
-                        if global_step % cfg.log_interval == 0:
-                            running_loss = 0.0
-                            window_tokens = 0
-                            t_window = time.time()
+                        log_metric({
+                            "event": "train",
+                            "epoch": epoch,
+                            "step": global_step,
+                            "loss": round(avg_loss, 5),
+                            "ppl": round(ppl, 2),
+                            "lr": lr,
+                            "grad_norm_avg": round(avg_gnorm, 4),
+                            "grad_norm_max": round(window_grad_norm_max, 4),
+                            "clip_pct": round(clip_pct, 1),
+                            "tok_per_s": round(tps, 1),
+                            "mfu_pct": round(mfu_pct, 2),
+                            "data_wait_pct": round(data_pct, 2),
+                            "pad_waste_pct": round(pad_pct, 2),
+                            "step_ms": round(step_ms, 1),
+                            "tokens_seen": tokens_seen,
+                            "samples_consumed": committed_samples,
+                            "vram_live_gb": round(vram_live_gb, 3),
+                            "vram_peak_gb": round(vram_peak_gb, 3),
+                            "elapsed_s": round(elapsed_now, 1),
+                        })
 
+                        if global_step % cfg.log_interval == 0:
+                            window_steps = 0
+                            window_loss = 0.0
+                            window_valid_tokens = 0
+                            window_total_slots = 0
+                            window_grad_norm_sum = 0.0
+                            window_grad_norm_max = 0.0
+                            window_clipped_count = 0
+                            window_data_time = 0.0
+                            t_window = time.perf_counter()
+
+                    did_pause_op = False
                     if val_loader is not None and global_step % cfg.eval_interval == 0:
-                        val_loss = evaluate(model, val_loader, device, cfg.eval_batches)
+                        val_loss, val_s = evaluate(model, val_loader, device, cfg.eval_batches)
                         val_ppl = math.exp(min(20.0, val_loss))
                         improved = val_loss < best_val_loss
                         flag = " ★ 新低!" if improved else ""
-                        pbar.write(f"  [验证] step {global_step:>6}   val_loss={val_loss:.4f}   val_ppl={val_ppl:.2f}{flag}")
+                        print(f"  [验证] step {global_step:>6}   val_loss={val_loss:.4f}   "
+                              f"val_ppl={val_ppl:.2f}   ({val_s:.1f}s){flag}", flush=True)
+                        log_metric({
+                            "event": "eval",
+                            "step": global_step,
+                            "tokens_seen": tokens_seen,
+                            "val_loss": round(val_loss, 5),
+                            "val_ppl": round(val_ppl, 2),
+                            "val_s": round(val_s, 2),
+                            "is_best": improved,
+                            "elapsed_s": round(total_elapsed_s(), 1),
+                        })
                         if improved:
                             best_val_loss = val_loss
                             if not args.no_save:
                                 atomic_save(model.state_dict(), best_ckpt_path)
+                        did_pause_op = True
 
                     if global_step % cfg.save_interval == 0:
                         save_resume_checkpoint(epoch, committed_samples, tag="定时")
+                        did_pause_op = True
+
+                    # 若刚执行过评估/存盘，重置计时窗口，避免将评估/写盘耗时污染吞吐 tok/s
+                    if did_pause_op and global_step % cfg.log_interval == 0:
+                        t_window = time.perf_counter()
 
                     if args.max_steps > 0 and global_step >= args.max_steps:
                         stop_early = True
                         break
 
-            # 每个 epoch 结束后归零 start_sample_idx
+                t_iter_start = time.perf_counter()
+
             start_sample_idx = 0
             if stop_early:
                 print(f"\n  [已达 --max-steps={args.max_steps}，提前结束]")
@@ -403,21 +587,32 @@ def main():
         save_resume_checkpoint(cur_epoch, committed_samples, tag="紧急")
         sys.exit(0)
 
-    # 结束收尾：再跑一次最终验证 + 保存最终权重与最新断点
+    # 结束收尾：再跑一次最终验证 + 保存最终纯权重
     if val_loader is not None:
-        final_val = evaluate(model, val_loader, device, cfg.eval_batches)
-        print(f"\n  [最终验证] step {global_step:,}   val_loss={final_val:.4f}   val_ppl={math.exp(min(20, final_val)):.2f}")
+        final_val, val_s = evaluate(model, val_loader, device, cfg.eval_batches)
+        final_ppl = math.exp(min(20.0, final_val))
+        print(f"\n  [最终验证] step {global_step:,}   val_loss={final_val:.4f}   val_ppl={final_ppl:.2f}   ({val_s:.1f}s)")
+        log_metric({
+            "event": "eval_final",
+            "step": global_step,
+            "tokens_seen": tokens_seen,
+            "val_loss": round(final_val, 5),
+            "val_ppl": round(final_ppl, 2),
+            "val_s": round(val_s, 2),
+            "elapsed_s": round(total_elapsed_s(), 1),
+        })
         if final_val < best_val_loss:
             best_val_loss = final_val
             if not args.no_save:
                 atomic_save(model.state_dict(), best_ckpt_path)
 
     if not args.no_save:
-        save_resume_checkpoint(cur_epoch, committed_samples, tag="收尾")
+        if global_step != last_saved_step:
+            save_resume_checkpoint(cur_epoch, committed_samples, tag="收尾")
         atomic_save(model.state_dict(), final_ckpt_path)
-        print(f"\n  训练完成！最终纯权重已保存：{final_ckpt_path}")
+        print(f"\n  训练完成！总耗时：{fmt_duration(total_elapsed_s())} | 最终纯权重：{final_ckpt_path}")
         if os.path.exists(best_ckpt_path):
-            print(f"  验证集最优权重已保存：{best_ckpt_path} (val_loss={best_val_loss:.4f})")
+            print(f"  验证集最优权重：{best_ckpt_path} (val_loss={best_val_loss:.4f})")
 
 
 if __name__ == "__main__":
