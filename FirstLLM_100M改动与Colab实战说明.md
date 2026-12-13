@@ -119,16 +119,20 @@
 │                                                                     │
 │  /content/Learn-LLM/FirstLLM_100M_Colab/                            │
 │    ├── data/processed/pretrain.jsonl  ← 放本地高速 SSD（读得飞快！） │
-│    └── ckpt/  ─────────(软链接 ln -s)─────────┐                      │
-│                                              │                      │
-└──────────────────────────────────────────────┼──────────────────────┘
-                                               ▼
+│    ├── ckpt/  ─────────(软链接 ln -s)─────────┐                      │
+│    └── logs/  ─────────(软链接 ln -s)─────────┼──┐                   │
+└───────────────────────────────────────────────┼──┼───────────────────┘
+                                                ▼  ▼
 ┌─────────────────── Google 云端硬盘（永久不丢！）────────────────────┐
 │  /content/drive/MyDrive/FirstLLM_100M_ckpt/                         │
-│    ├── pretrain_last.pt   (1.2GB 真断点，每 500 步原子覆盖)          │
-│    ├── pretrain_best.pth  (400MB 验证集最优底座)                     │
-│    ├── pretrain_final.pth (400MB 最终底座)                           │
-│    └── sft_final.pth      (400MB 最终对话模型)                       │
+│    ├── pretrain_last.pt   (1.15GB 真断点，每 500 步原子覆盖)         │
+│    ├── pretrain_best.pth  (383MB 验证集最优底座)                     │
+│    ├── pretrain_final.pth (383MB 最终底座)                           │
+│    ├── sft_final.pth      (383MB 最终对话模型)                       │
+│    └── logs/                                                        │
+│        ├── train_pretrain.log (完整预训练 loss/val/ppl/tok/s 曲线)   │
+│        ├── train_sft.log      (完整 SFT 微调日志)                    │
+│        └── eval_chat.txt      (Cell 7 抽测对话原样归档留给二代对比)  │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 

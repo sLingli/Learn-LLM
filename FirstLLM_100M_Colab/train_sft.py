@@ -16,6 +16,7 @@ import argparse
 import gc
 import math
 import os
+import sys
 import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -23,6 +24,21 @@ from tqdm import tqdm
 from config.llm_config import ModelConfig
 from data.dataset import SFTDataset, collate_fn
 from model.llama import MiniLLaMA
+
+
+class Tee:
+    """把输出同时写到屏幕和日志文件"""
+
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, data):
+        for s in self.streams:
+            s.write(data)
+
+    def flush(self):
+        for s in self.streams:
+            s.flush()
 
 
 def atomic_save(obj, path: str) -> None:
@@ -50,6 +66,9 @@ def main():
     cfg = ModelConfig()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     os.makedirs(args.out_dir, exist_ok=True)
+    os.makedirs("logs", exist_ok=True)
+    _log_file = open("logs/train_sft.log", "a" if not args.no_resume else "w", encoding="utf-8", buffering=1)
+    sys.stdout = Tee(sys.stdout, _log_file)
 
     # 1. 造模型（100M）
     model = MiniLLaMA(cfg).to(device)
