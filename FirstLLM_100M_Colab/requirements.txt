@@ -1,0 +1,7 @@
+# Colab 环境中已预装带 CUDA 的 PyTorch，只需安装 tokenizers 和 datasets 即可：
+#   pip install -q tokenizers datasets
+torch>=2.1
+tokenizers
+datasets
+tqdm
+numpy

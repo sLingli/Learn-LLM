@@ -31,12 +31,15 @@ ckpt/
 # ============================================================
 FirstLLM/data/raw/
 FirstLLM/data/processed/
+FirstLLM_100M_Colab/data/raw/
+FirstLLM_100M_Colab/data/processed/
 
 
 # ============================================================
 #  训练日志与各类工具缓存
 # ============================================================
 FirstLLM/logs/
+FirstLLM_100M_Colab/logs/
 *.log
 .mypy_cache/
 .pytest_cache/
