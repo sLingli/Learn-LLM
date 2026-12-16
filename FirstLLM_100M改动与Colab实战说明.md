@@ -121,7 +121,7 @@
 ```text
 ┌──────────────────── Colab 虚拟机（断网即清空！）────────────────────┐
 │                                                                     │
-│  /content/Learn-LLM/FirstLLM_100M_Colab/                            │
+│  /content/Thymi-LLM/FirstLLM_100M_Colab/                            │
 │    ├── data/processed/pretrain.jsonl  ← 放本地高速 SSD（读得飞快！） │
 │    ├── ckpt/  ─────────(软链接 ln -s)─────────┐                      │
 │    └── logs/  ─────────(软链接 ln -s)─────────┼──┐                   │

@@ -23,7 +23,7 @@ datasets:
 
 本模型从纯随机初始化起步，在 Google Colab（NVIDIA L4 → A100-40GB 真断点接力）上按 **Chinchilla 1:20 缩放定律**完整预训练 **1.995B Tokens**，并进行了基础 2 轮 SFT 指令微调。它**刻意保留**了标准手写 Attention、逐行动态 Padding 与裸 Eager 执行，以获取真实硬件遥测基线，用于和后续二代工程与对齐升级版（`Thymi-v2`）做严格消融对比。
 
-> **开源代码与完整原始训练日志**：[GitHub · sLingli/Learn-LLM](https://github.com/sLingli/Learn-LLM)
+> **开源代码与完整原始训练日志**：[GitHub · sLingli/Thymi-LLM](https://github.com/sLingli/Thymi-LLM)
 
 ![Thymi-100M-v1 Training Dashboard](training_dashboard.png)
 
