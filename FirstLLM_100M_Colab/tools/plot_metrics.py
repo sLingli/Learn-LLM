@@ -117,7 +117,7 @@ def rolling_mean(arr: np.ndarray, window: int = 9) -> np.ndarray:
     return np.convolve(padded, kernel, mode="valid")[: len(arr)]
 
 
-def build_dashboard(pre_path: str, sft_path: str, out_path: str) -> None:
+def build_dashboard(pre_path: str, sft_path: str, out_path: str, model_name: str = "Thymi-100M-v1") -> None:
     font_used = configure_cjk_font()
     pre_rows = load_jsonl(pre_path)
     sft_rows = load_jsonl(sft_path)
@@ -343,7 +343,7 @@ def build_dashboard(pre_path: str, sft_path: str, out_path: str) -> None:
     for sp in ax6.spines.values():
         sp.set_color("#CBD5E1")
         sp.set_linewidth(1.1)
-    ax6.set_title("6. FirstLLM 100M 一代对照组毕业成绩单", fontsize=12.5, fontweight="bold", color=C_TEXT, pad=10, loc="left")
+    ax6.set_title(f"6. {model_name} 一代对照组毕业成绩单", fontsize=12.5, fontweight="bold", color=C_TEXT, pad=10, loc="left")
 
     last_tr = trains[-1]
     total_h = last_tr["elapsed_s"] / 3600.0
@@ -382,7 +382,7 @@ def build_dashboard(pre_path: str, sft_path: str, out_path: str) -> None:
 
     # 顶栏大标题
     fig.suptitle(
-        "FirstLLM 100M 一代满血对照组（20 亿 Tokens 预训练 + SFT）全维度观测报告",
+        f"{model_name} 一代满血对照组（20 亿 Tokens 预训练 + SFT）全维度观测报告",
         fontsize=16.5,
         fontweight="bold",
         color=C_TEXT,
@@ -404,12 +404,13 @@ def build_dashboard(pre_path: str, sft_path: str, out_path: str) -> None:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="绘制 FirstLLM 100M 全维度训练看板")
+    parser = argparse.ArgumentParser(description="绘制 Thymi-100M-v1 全维度训练看板")
     parser.add_argument("--pretrain-log", default="logs/metrics.jsonl")
     parser.add_argument("--sft-log", default="logs/sft_metrics.jsonl")
     parser.add_argument("--out", default="logs/training_dashboard.png")
+    parser.add_argument("--name", default="Thymi-100M-v1", help="图表主标题中的模型名称")
     args = parser.parse_args()
-    build_dashboard(args.pretrain_log, args.sft_log, args.out)
+    build_dashboard(args.pretrain_log, args.sft_log, args.out, model_name=args.name)
 
 
 if __name__ == "__main__":

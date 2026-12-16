@@ -41,6 +41,7 @@ FirstLLM_100M_Colab/data/processed/
 FirstLLM/logs/
 FirstLLM_100M_Colab/logs/
 *.log
+!FirstLLM_100M_Colab/results/*.log
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
