@@ -19,6 +19,7 @@ class ModelConfig:
     tie_word_embeddings: bool = True
     checkpoint_stride: int = 0
     rope_theta: float = 100000.0
+    partial_rotary_factor: float = 0.5
 
     def __post_init__(self):
         assert self.n_heads % self.n_kv_heads == 0, \

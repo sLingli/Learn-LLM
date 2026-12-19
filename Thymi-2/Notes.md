@@ -93,3 +93,48 @@ $$\text{每步有效 Tokens} = \text{batch\_size} \times \text{accumulation\_ste
    - PyTorch 2.4+ 原生融合算子 `F.rms_norm(x, (dim,), weight, eps)` 默认按标准版 `× weight` 算；如果以后想直接切原生函数，记得传 `1.0 + self.weight`（或者保持现在手写 + `torch.compile` 同样自动融合）。
 3. **⚠️ 跨格式转换防坑（导出标准 LLaMA 权重必看！）**
    - 如果未来想把 `Thymi-2` 的权重导出成标准 LLaMA / vLLM / GGUF 格式（那些框架默认乘 `w` 而不是 `1 + w`），**转换脚本里必须对所有 RMSNorm 权重做一次 `w_export = 1.0 + w_thymi`**！直接硬塞全 `0` 权重进去会导致整层输出直接变 `0`！
+
+
+---
+
+### 6. 二代融合版 `RoPE` vs 一代 `RoPE`：五大区别、4 数图解与优缺点
+
+对比代码：
+- **一代**（[`FirstLLM/model/llama.py:85-185`](file:///c:/Users/DELL/Desktop/LLM/FirstLLM/model/llama.py#L85-L185)）：Meta 原始 LLaMA 奇偶拆对 + 全维度旋转 + 固定从位置 0 开始切片。
+- **二代**（[`Thymi-2/model/thymi.py:24-49`](file:///c:/Users/DELL/Desktop/LLM/Thymi-2/model/thymi.py#L24-L49)）：融合 **Qwen3.8 / GLM-5.3 的实数 `rotate_half`** + **Qwen3.8 / DeepSeek MLA 的 `Partial RoPE`** + **KV Cache 位置偏移友好布局**。
+
+#### 核心区别总览
+
+| 对比维度 | 一代 `RoPE`（Meta 原始派） | 二代 `RoPE`（`Thymi-2` 融合派） |
+|---|---|---|
+| **① 旋转配对方式** | **奇偶配对** `(0,1), (2,3)...`，需 `0::2` / `1::2` + `stack` + `flatten(-2)` 交错拼回 | **前后劈半 `rotate_half`** `(i, i + d/2)`，只需 `torch.cat((-x2, x1))` 与 1 行 `(q * cos) + (rotate_half(q) * sin)` |
+| **② 旋转维度范围** | 全维度 100% 强制旋转（64/64 维） | **`Partial RoPE` 部分旋转**（`partial_rotary_factor = 0.5`，前 32 维转角度标坐标，后 32 维纯语义直通；改 `1.0` 无缝切回全转） |
+| **③ 频率基数与窗口** | `max_seq_len = 512`，`rope_theta = 10,000` | `max_seq_len = 2048`，`rope_theta = 100,000`（拉慢低频时针，防长文撞表） |
+| **④ 张量形状约定** | 在 `transpose` 前旋转：`(B, T, H, Dh)` 配 `(1, T, 1, Dh/2)` | 统一在 `transpose` 后旋转：**`(B, H, T, Dh)`** 配 **`(1, 1, T, rotary_dim)`**，出门直接喂原生 `SDPA FlashAttention` |
+| **⑤ 推理 KV Cache 支持** | 切片写死 `freqs[:T]`，不支持单步增量偏移 | 支持按当前生成位点切 **`freqs[start_pos : start_pos + T]`**，原生兼容 KV Cache Decode |
+
+---
+
+#### 4 个数字 `[a, b, c, d]` 永久记住 `rotate_half` + `Partial RoPE`
+
+假设某向量只有 4 维 `q = [a, b, c, d]`，`rotary_dim = 2`（只转前一半），且频率表把同一角度拼成两份 `cos = [cosθ, cosθ]`、`sin = [sinθ, sinθ]`：
+1. **劈开**：`q_rot = [a, b]`（去旋转），`q_pass = [c, d]`（原样直通）；
+2. **翻半**：`rotate_half([a, b]) = [-b, a]`；
+3. **旋转**：`[a, b] * [cosθ, cosθ] + [-b, a] * [sinθ, sinθ] = [a·cosθ - b·sinθ, b·cosθ + a·sinθ]`（标准二维平面旋转公式！）；
+4. **粘回**：`cat([a', b'], [c, d]) = [a', b', c, d]`。
+
+---
+
+#### 二代写法的 4 大优点
+
+1. **代码减半、访存更连续、更吃 `torch.compile` 红利**：去掉繁琐的步长隔位切片 `0::2` / `1::2` 与 `stack/flatten`，纯连续切片 + 逐元素乘加，方便 PyTorch 编译器融合成单核 Triton Kernel；
+2. **放弃复数 `complex64`（避坑 DeepSeek 原生复数写法）**：虽然 `torch.view_as_complex` 只有 3 行，但复数类型在 `torch.compile`、低精度混合计算和 ONNX/端侧导出时容易踩兼容坑，实数 `cos/sin` 生态最稳；
+3. **语义与位置解耦（`Partial RoPE` 收益）**：长文“大海捞针”检索（如第 10 行定义变量、第 1500 行召回）本质是纯语义匹配，不该被远距离位置旋转干扰；留一半维度不旋转，既省一半旋转算力，长距检索与外推反而更稳；
+4. **严格 `bf16` 安全与架构对齐**：全程 FP32 算三角旋转（建议在乘加前显式 `.float()` 防止 `cos/sin` 意外变半精度），出口统一 `.type_as(q)` 保证 `bf16` 进必 `bf16` 出；同时完全对齐 Hugging Face `transformers`（Qwen / Llama / Mistral / GLM）主流实现。
+
+---
+
+#### 客观缺点与 2 个注意事项
+
+1. **`Partial RoPE` 在极短句/强局部序任务上的权衡**：如果旋转维度缩得过小（比如只留 8 维），模型分辨近距离细微词序的能力会变弱；经验上保留 **50%（32 维，16 对表针）** 或 **25%（大 `head_dim=256` 时的 64 维）** 是黄金甜点，咱们的 `head_dim=64` 选 `0.5`（32 维）刚好够稳。
+2. **⚠️ 跨派别权重不直接互通（奇偶派 vs 前后劈半派）**：虽然两种 RoPE 数学上等价（只是隐维排列顺序不同），但如果拿“奇偶派”训出来的 `wq/wk` 权重硬塞进“前后劈半派”代码里直接跑推理会乱套，必须按对应维度置换矩阵重排——`Thymi-2` 从头自训且对齐 HF 劈半派，不存在转换负担，记住这个区别就行。
